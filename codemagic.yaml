@@ -1,0 +1,30 @@
+# Codemagic CI for Cyanide — unsigned arm64e IPA (mirrors .github/workflows/build.yaml)
+workflows:
+  ios-unsigned:
+    name: Cyanide Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        SCHEME: Cyanide
+        CONFIG: Release
+        SDK: iphoneos
+        ARCHS: arm64e
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    scripts:
+      - name: Init submodules (public only)
+        script: |
+          set -e
+          if [ -f .gitmodules ]; then
+            git config submodule.Cyanide/tweaks/private.update none || true
+            git submodule update --init --recursive
+          fi
+      - name: Compile Cyanide (unsigned)
+        script: |
+          set -e
+          chmod +x ./build.sh ./scripts/build.sh ./scripts/gen-changelog.sh
+          ./build.sh
+    artifacts:
+      - build/Cyanide.ipa
+      - build/*.ipa

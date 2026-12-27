@@ -3700,8 +3700,9 @@ static void settings_safe_detach_duo_session_async(void)
 // Safety:
 //  - Userland file edit only. Uses the same sandbox unlock the other
 //    file-writing tweaks use (existing grant -> saved launchd token ->
-//    patch_sandbox_ext) and never touches SpringBoard, KRW/Duo state or the
-//    tweak-apply pipeline.
+//    patch_sandbox_ext, which mtefix19 routes to the proven iOS 27 token
+//    method instead of the pre-27 raw struct walk) and never touches
+//    SpringBoard, KRW/Duo state or the tweak-apply pipeline.
 //  - Only /var/mobile/Containers/Data/Application containers whose metadata
 //    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
 //    skipped, as is any container whose metadata or preferences plist cannot

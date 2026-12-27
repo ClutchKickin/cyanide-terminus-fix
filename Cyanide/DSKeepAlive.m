@@ -10,10 +10,23 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <UIKit/UIKit.h>
+#import <mach/mach.h>
+#import <os/proc.h>
 
 static AVAudioPlayer *gKeepAlivePlayer;
 static BOOL gKeepAliveRunning = NO;
 static BOOL gKeepAliveObserversInstalled = NO;
+// mtefix13: bounded UIBackgroundTask held across an audio interruption. iOS
+// suspends an app whose silent audio was interrupted; keeping the app alive
+// for a short window lets Siri / notification sounds / short clips come and
+// go without suspending Cyanide (and the parked SpringBoard session) at all.
+// Capped well below UIKit's ~30 s background-task watchdog, ended on every
+// exit path (interruption ended, foreground, window elapsed, expiry, disable).
+static const int64_t kKeepAliveInterruptionGraceSeconds = 25;
+static const int kKeepAliveInterruptionGraceRetries = 3;
+static UIBackgroundTaskIdentifier gKeepAliveGraceTask = (UIBackgroundTaskIdentifier)-1;
+static uint64_t gKeepAliveGraceGeneration = 0;
+static dispatch_source_t gKeepAliveMemoryPressureSource = nil;
 
 static NSObject *ds_keepalive_lock(void)
 {
@@ -163,6 +176,125 @@ static void ds_keepalive_rebuild(NSString *reason)
     }
 }
 
+// mtefix13: log-only memory diagnostics. Nothing here changes behavior; it
+// records the app's footprint and jetsam headroom at lifecycle and pressure
+// events so a future suspension/kill can be explained instead of guessed.
+static void ds_log_memory_state(const char *tag)
+{
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
+                                 (task_info_t)&vmInfo, &count);
+    unsigned long long footprintMB =
+        (kr == KERN_SUCCESS) ? (vmInfo.phys_footprint >> 20) : 0ULL;
+    unsigned long long availableMB =
+        (unsigned long long)os_proc_available_memory() >> 20;
+    log_user("[APP] Memory %s: footprint=%lluMB available=%lluMB\n",
+             tag ?: "state", footprintMB, availableMB);
+}
+
+// mtefix13: bounded interruption grace window. Main-queue only (UIKit
+// background tasks), guarded by generation so a stale timer/expiry can never
+// end a newer task. The timer ends the task at 25 s, before the ~30 s watchdog.
+static void ds_keepalive_grace_end(const char *reason)
+{
+    void (^endTask)(void) = ^{
+        @synchronized (ds_keepalive_lock()) {
+            if (gKeepAliveGraceTask == UIBackgroundTaskInvalid) return;
+            UIBackgroundTaskIdentifier task = gKeepAliveGraceTask;
+            gKeepAliveGraceTask = UIBackgroundTaskInvalid;
+            gKeepAliveGraceGeneration++;
+            [[UIApplication sharedApplication] endBackgroundTask:task];
+            log_user("[APP] Interruption grace ended (%s).\n", reason ?: "unknown");
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        endTask();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), endTask);
+    }
+}
+
+static void ds_keepalive_grace_begin(void)
+{
+    void (^beginTask)(void) = ^{
+        @synchronized (ds_keepalive_lock()) {
+            if (!gKeepAliveRunning) return;
+            if (gKeepAliveGraceTask != UIBackgroundTaskInvalid) {
+                log_user("[APP] Interruption grace already held; window unchanged.\n");
+                return;
+            }
+            UIApplication *app = [UIApplication sharedApplication];
+            __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+            task = [app beginBackgroundTaskWithName:@"cyanide.keepalive.interruption"
+                                  expirationHandler:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @synchronized (ds_keepalive_lock()) {
+                        if (gKeepAliveGraceTask != task) return;
+                        gKeepAliveGraceTask = UIBackgroundTaskInvalid;
+                        gKeepAliveGraceGeneration++;
+                        [[UIApplication sharedApplication] endBackgroundTask:task];
+                        log_user("[WARN] Interruption grace expired by iOS; app may suspend until the interruption ends.\n");
+                    }
+                });
+            }];
+            if (task == UIBackgroundTaskInvalid) {
+                log_user("[WARN] Interruption grace could not be acquired; app may suspend during the interruption.\n");
+                return;
+            }
+            gKeepAliveGraceTask = task;
+            uint64_t generation = ++gKeepAliveGraceGeneration;
+            log_user("[APP] Interruption grace started (task=%lu, %llds, keepAlive=%d).\n",
+                     (unsigned long)task, (long long)kKeepAliveInterruptionGraceSeconds,
+                     ds_keepalive_is_running() ? 1 : 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         kKeepAliveInterruptionGraceSeconds * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                @synchronized (ds_keepalive_lock()) {
+                    if (gKeepAliveGraceGeneration != generation || gKeepAliveGraceTask != task) return;
+                    gKeepAliveGraceTask = UIBackgroundTaskInvalid;
+                    gKeepAliveGraceGeneration++;
+                    [[UIApplication sharedApplication] endBackgroundTask:task];
+                    log_user("[APP] Interruption grace ended (window elapsed).\n");
+                }
+            });
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        beginTask();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), beginTask);
+    }
+}
+
+// mtefix13: bounded revive retry for interruption-ended. iOS can still be
+// releasing the audio session at the instant the notification fires; retry
+// up to kKeepAliveInterruptionGraceRetries times, one second apart.
+static void ds_keepalive_revive_with_retry(NSString *reason, int attemptsLeft)
+{
+    @synchronized (ds_keepalive_lock()) {
+        if (!gKeepAliveRunning) return;
+        if (gKeepAlivePlayer && gKeepAlivePlayer.isPlaying) return;
+        if (ds_keepalive_arm_locked()) {
+            log_user("[APP] Keep Alive revived (%s).\n", reason.UTF8String);
+            settings_background_live_arm("Keep Alive resumed");
+            return;
+        }
+        if (attemptsLeft <= 0) {
+            log_user("[WARN] Keep Alive revive failed (%s); StatBar updates may pause until app foreground.\n",
+                     reason.UTF8String);
+            return;
+        }
+        log_user("[APP] Keep Alive revive retry (%s): %d left.\n", reason.UTF8String, attemptsLeft);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        ds_keepalive_revive_with_retry(reason, attemptsLeft - 1);
+    });
+}
+
 static void ds_keepalive_install_observers_once(void)
 {
     if (gKeepAliveObserversInstalled) return;
@@ -175,17 +307,29 @@ static void ds_keepalive_install_observers_once(void)
                      queue:nil
                 usingBlock:^(NSNotification *note) {
         NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+        NSNumber *reasonNum = note.userInfo[AVAudioSessionInterruptionReasonKey];
+        NSNumber *optionNum = note.userInfo[AVAudioSessionInterruptionOptionKey];
         if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
+            log_user("[APP] Audio interruption began (reason=%lu, options=%lu, keepAlive=%d).\n",
+                     (unsigned long)reasonNum.unsignedIntegerValue,
+                     (unsigned long)optionNum.unsignedIntegerValue,
+                     ds_keepalive_is_running() ? 1 : 0);
+            ds_log_memory_state("interruption began");
             // The silent audio stopped: iOS may suspend Cyanide now, so no
             // live-tweak call may be started in the background.
             excport_gate_set_background_live(false);
+            ds_keepalive_grace_begin();
         }
         if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+            log_user("[APP] Audio interruption ended (options=%lu, keepAlive=%d).\n",
+                     (unsigned long)optionNum.unsignedIntegerValue,
+                     ds_keepalive_is_running() ? 1 : 0);
+            ds_keepalive_grace_end("interruption ended");
             // iOS posts this when the interrupting audio finishes (call hung up,
             // Siri dismissed, alarm dismissed). Reactivate even if the OS didn't
             // set AVAudioSessionInterruptionOptionShouldResume — silent keepalive
             // doesn't get that hint reliably on iOS 18.
-            ds_keepalive_revive(@"interruption ended");
+            ds_keepalive_revive_with_retry(@"interruption ended", kKeepAliveInterruptionGraceRetries);
             settings_background_live_arm("Keep Alive resumed");
         }
     }];
@@ -220,13 +364,66 @@ static void ds_keepalive_install_observers_once(void)
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
         (void)note;
+        ds_keepalive_grace_end("app became active");
         ds_keepalive_revive(@"app became active");
     }];
+
+    // mtefix13: log-only memory diagnostics. None of these handlers change
+    // behavior; they only record what the system reported.
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        ds_keepalive_grace_end("will enter foreground");
+        ds_log_memory_state("will enter foreground");
+    }];
+
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        ds_log_memory_state("entered background");
+    }];
+
+    [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        log_user("[WARN] Memory warning received (keepAlive=%d).\n",
+                 ds_keepalive_is_running() ? 1 : 0);
+        ds_log_memory_state("memory warning");
+    }];
+
+    if (!gKeepAliveMemoryPressureSource) {
+        dispatch_source_t source = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (source) {
+            dispatch_source_set_event_handler(source, ^{
+                unsigned long flags = (unsigned long)dispatch_source_get_data(source);
+                const char *level = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) ? "critical"
+                                  : (flags & DISPATCH_MEMORYPRESSURE_WARN) ? "warn" : "normal";
+                log_user("[APP] Memory pressure %s (flags=%#lx, keepAlive=%d).\n",
+                         level, flags, ds_keepalive_is_running() ? 1 : 0);
+                ds_log_memory_state(level);
+            });
+            dispatch_resume(source);
+            gKeepAliveMemoryPressureSource = source;
+        }
+    }
 }
 
 void ds_keepalive_apply_enabled(BOOL enabled)
 {
     @synchronized (ds_keepalive_lock()) {
+        // mtefix13: install the observers on the first call regardless of the
+        // setting so the log-only diagnostics (interruption, memory) always run.
+        ds_keepalive_install_observers_once();
+
         if (!enabled) {
             BOOL wasArmed = gKeepAlivePlayer || gKeepAliveRunning;
             [gKeepAlivePlayer stop];
@@ -238,6 +435,9 @@ void ds_keepalive_apply_enabled(BOOL enabled)
             if (wasArmed) {
                 log_user("[APP] Keep Alive disabled; app-side tweak feeds can pause when minimized.\n");
             }
+            // @synchronized is recursive on this thread; grace_end only hops
+            // to the main queue when called from another thread.
+            ds_keepalive_grace_end("keep alive disabled");
             return;
         }
 
@@ -246,7 +446,6 @@ void ds_keepalive_apply_enabled(BOOL enabled)
         if (!ds_keepalive_arm_locked()) return;
 
         gKeepAliveRunning = YES;
-        ds_keepalive_install_observers_once();
     }
 }
 

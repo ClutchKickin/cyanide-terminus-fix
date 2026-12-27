@@ -639,6 +639,36 @@ static BOOL KRWDirectLoadClonedModel(
             if (error) *error = directoryError;
             return NO;
         }
+        // mtefix13: sweep stale model files left behind by a previous process
+        // that was killed mid-load. The normal path deletes each .hwx after
+        // its unload; only files older than 120 s are removed so a
+        // concurrently running worker process's in-flight model (seconds old)
+        // can never be touched.
+        {
+            NSArray<NSURL *> *existingModels = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtURL:_modelDirectory
+              includingPropertiesForKeys:@[NSURLContentModificationDateKey]
+                                 options:NSDirectoryEnumerationSkipsHiddenFiles
+                                   error:nil];
+            NSDate *staleCutoff = [NSDate dateWithTimeIntervalSinceNow:-120.0];
+            NSUInteger sweptModels = 0;
+            for (NSURL *candidate in existingModels) {
+                if (![candidate.pathExtension isEqualToString:@"hwx"]) continue;
+                NSDate *modified = nil;
+                if (![candidate getResourceValue:&modified
+                                          forKey:NSURLContentModificationDateKey
+                                           error:nil] || !modified) continue;
+                if ([modified compare:staleCutoff] != NSOrderedAscending) continue;
+                if ([[NSFileManager defaultManager] removeItemAtURL:candidate
+                                                              error:nil]) {
+                    sweptModels++;
+                }
+            }
+            if (sweptModels > 0) {
+                KRWTransportLog("swept %lu stale .hwx model file(s) from krw-models",
+                                (unsigned long)sweptModels);
+            }
+        }
         _heldObjects = [NSMutableArray array];
         [_heldObjects addObject:_client];
         _heldLock = [NSLock new];

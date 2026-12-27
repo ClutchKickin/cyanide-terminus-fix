@@ -3708,6 +3708,11 @@ static void settings_safe_detach_duo_session_async(void)
 //    Browser operation left a warm fastkill session (or a warm-up in flight),
 //    it is torn down before and after the plist pass, so leaving Cyanide right
 //    after this action cannot freeze SpringBoard on a hijacked launchd.
+//  - mtefix23: the metadata root-read fallback (settings_root_read_file ->
+//    pm_with_launchd_session("file browser root read")) was the hidden launchd
+//    hijack: unreadable container metadata made THIS action warm a launchd
+//    RemoteCall session mid-scan. It is gone — metadata is read by mobile
+//    only; containers mobile cannot read are skipped (pure userland I/O).
 //  - Only /var/mobile/Containers/Data/Application containers whose metadata
 //    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
 //    skipped, as is any container whose metadata or preferences plist cannot
@@ -3937,8 +3942,15 @@ static NSData *settings_app_ui_read_metadata(NSString *path)
 {
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (data.length) return data;
-    // Same fallback FBAppContainers uses for metadata mobile cannot read.
-    return settings_root_read_file(path, 256 * 1024, NULL, NULL);
+    // mtefix23: NEVER fall back to settings_root_read_file() here. That helper
+    // goes through pm_with_launchd_session("file browser root read"), which
+    // warms a launchd (pid=1) RemoteCall session — the "PROCMGR fastkill:
+    // warming launchd RemoteCall session (one-time hijack)" hijack — right in
+    // the middle of the 3rd-Party App UI scan. Leaving Cyanide with that warm
+    // session is what froze SpringBoard on its next launchd XPC and caused the
+    // watchdog respring. Containers whose metadata mobile cannot read are
+    // simply skipped; the action is pure userland file I/O only.
+    return nil;
 }
 
 static void pm_teardown_fastkill_session_for_terminate(const char *reason);
@@ -4006,6 +4018,7 @@ static void settings_third_party_app_ui_async(BOOL force)
 
             static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
             NSUInteger patched = 0, already = 0, skipped = 0, failed = 0, backedUp = 0;
+            NSUInteger unreadableMeta = 0;
             BOOL cleanedOwn = NO;
 
             for (NSString *uuid in uuids) {
@@ -4013,7 +4026,17 @@ static void settings_third_party_app_ui_async(BOOL force)
                 NSString *metaPath = [container stringByAppendingPathComponent:
                     @".com.apple.mobile_container_manager.metadata.plist"];
                 NSData *metaData = settings_app_ui_read_metadata(metaPath);
-                if (!metaData.length) { skipped++; continue; }
+                if (!metaData.length) {
+                    // mtefix23: unreadable by mobile -> skip (never read as root
+                    // through launchd; see settings_app_ui_read_metadata).
+                    unreadableMeta++;
+                    if (unreadableMeta <= 5) {
+                        printf("[APPUI] skip container %s: metadata unreadable by mobile (launchd root read not used)\n",
+                               uuid.UTF8String);
+                    }
+                    skipped++;
+                    continue;
+                }
                 id meta = [NSPropertyListSerialization propertyListWithData:metaData
                                                                     options:0
                                                                      format:NULL

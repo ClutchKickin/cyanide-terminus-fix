@@ -14,6 +14,8 @@
 #import <mach/mach.h>
 #import <mach/mach_host.h>
 #import <mach/mach_time.h>
+#import <mach/task_info.h>
+#import <os/proc.h>
 #import <sys/socket.h>
 #import <sys/mman.h>
 #import <sys/sysctl.h>
@@ -1468,6 +1470,23 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                 @"KASLR DISCLOSURE result=%d total_ms=%llu reason=%s",
                 status, ElapsedMilliseconds(_kaslrStartTicks),
                 kslide_last_reason()]];
+            // mtefix15: log-only. kslide_resolve releases its squeeze hold
+            // (squeeze_release) before returning; this line proves the
+            // footprint drops back after the groom instead of staying at the
+            // jetsam edge.
+            {
+                task_vm_info_data_t vmInfo;
+                mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
+                kern_return_t vmKR = task_info(mach_task_self(), TASK_VM_INFO,
+                    (task_info_t)&vmInfo, &vmCount);
+                unsigned long long footprintMB = (vmKR == KERN_SUCCESS)
+                    ? (vmInfo.phys_footprint >> 20) : 0ULL;
+                unsigned long long availableMB =
+                    (unsigned long long)os_proc_available_memory() >> 20;
+                [self emit:[NSString stringWithFormat:
+                    @"KASLR DISCLOSURE memory after: footprint=%lluMB available=%lluMB",
+                    footprintMB, availableMB]];
+            }
             if (status != KSLideStatusKernelcacheUnavailable || bundled ||
                 !preexistingCache || attempt != 0) {
                 break;

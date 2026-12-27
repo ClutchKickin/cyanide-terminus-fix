@@ -522,10 +522,10 @@ static bool pm_task_for_entry(uint64_t proc, uint64_t *taskOut) {
 
     uint32_t procSpan = MAX(off_proc_p_pid + 4, off_proc_p_proc_ro + 8);
     if (!kaddr_is_mapped(proc, procSpan)) return false;
-    uint64_t procRo = kread64(proc + off_proc_p_proc_ro);
+    uint64_t procRo = xpaci(kread64(proc + off_proc_p_proc_ro));
     if (!procmgr_is_kern_ptr(procRo) ||
         !kaddr_is_mapped(procRo, off_proc_ro_pr_task + 8)) return false;
-    uint64_t task = kread64(procRo + off_proc_ro_pr_task);
+    uint64_t task = xpaci(kread64(procRo + off_proc_ro_pr_task));
     if (!procmgr_is_kern_ptr(task)) return false;
     *taskOut = task;
     return true;

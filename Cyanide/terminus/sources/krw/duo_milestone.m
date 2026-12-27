@@ -1023,6 +1023,69 @@ static pid_t RCTargetPIDFromArguments(void) {
     return value > 1 && value <= INT32_MAX ? (pid_t)value : -1;
 }
 
+/* libproc is present on iOS, but its public declarations are omitted from
+ * the iPhoneOS SDK.  Only the pid-list lookup used to resolve the target pid
+ * in userspace is declared here. */
+extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer,
+                         uint32_t buffersize);
+extern int proc_name(int pid, char *buffer, uint32_t buffersize);
+
+/*
+ * Resolve a process pid without touching kernel memory: libproc pid list +
+ * proc_name first, then sysctl(KERN_PROC_ALL) kp_proc.p_comm.  The kernel
+ * name path (RCResolveProcByName) walks the whole allproc list, which is
+ * newest-first so a boot-time process such as SpringBoard sits at the tail.
+ * Under the bulk read session every 16-byte window retarget is one ANE model
+ * load, so that walk issued ~1,500 loads and pushed the Duo general-session
+ * bring-up past its ready deadline.  With a pid, RCResolveProcByPID uses the
+ * kernel PID hash and needs only a handful of windows.
+ */
+static pid_t RCDuoUserspacePIDByName(const char *name) {
+    if (!name || !name[0]) return 0;
+    const int capacity = 8192;
+    pid_t *pids = malloc(sizeof(pid_t) * (size_t)capacity);
+    if (pids) {
+        int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, pids,
+                                  capacity * (int)sizeof(pid_t));
+        int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
+        if (count > capacity) count = capacity;
+        for (int i = 0; i < count; ++i) {
+            pid_t pid = pids[i];
+            if (pid <= 0) continue;
+            char pname[64] = {0};
+            if (proc_name(pid, pname, (uint32_t)sizeof(pname)) > 0 &&
+                strcmp(pname, name) == 0) {
+                free(pids);
+                return pid;
+            }
+        }
+        free(pids);
+    }
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t length = 0;
+    if (sysctl(mib, 4, NULL, &length, NULL, 0) != 0 || length == 0) return 0;
+    size_t bufferSize = length + 32 * sizeof(struct kinfo_proc);
+    void *buffer = malloc(bufferSize);
+    if (!buffer) return 0;
+    size_t got = bufferSize;
+    pid_t found = 0;
+    if (sysctl(mib, 4, buffer, &got, NULL, 0) == 0 &&
+        got >= sizeof(struct kinfo_proc)) {
+        size_t count = got / sizeof(struct kinfo_proc);
+        const struct kinfo_proc *procs = (const struct kinfo_proc *)buffer;
+        for (size_t i = 0; i < count; ++i) {
+            const char *comm = procs[i].kp_proc.p_comm;
+            if (comm[0] &&
+                strncmp(comm, name, sizeof(procs[i].kp_proc.p_comm)) == 0) {
+                found = procs[i].kp_proc.p_pid;
+                if (found > 0) break;
+            }
+        }
+    }
+    free(buffer);
+    return found;
+}
+
 static BOOL RCResolvePortKobject(uint64_t selfTask, mach_port_t name,
                                  uint64_t *threadOut, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
@@ -10705,6 +10768,15 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     RCLog(logger, @"RC DUO BEGIN slide=0x%016llx", info.kernelSlide);
     if (runOverlay && progress) progress(0);
     pid_t springBoardPID = RCTargetPIDFromArguments();
+    if (springBoardPID <= 1) {
+        /* Resolve SpringBoard's pid in userspace so the kernel lookup uses the
+         * PID hash.  The name-based fallback below walks the entire allproc
+         * list, which on this newest-first list put SpringBoard at the tail
+         * and cost ~1,500 ANE model loads (one per 16-byte bulk window). */
+        springBoardPID = RCDuoUserspacePIDByName("SpringBoard");
+        RCLog(logger, @"RC DUO TARGET_PID source=userspace pid=%d",
+              (int)springBoardPID);
+    }
     if (!RCReadSessionBegin(&operationError,
                             @"remote-call discovery")) goto cleanup;
     readSessionOpen = YES;

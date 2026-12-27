@@ -18,8 +18,11 @@ static const NSTimeInterval KRWLoadRetryDrainTimeout = 5.0;
 // Minimum gap between two ANE client operations (load or unload). The H18
 // driver keeps finishing a submitted request after the user-space call
 // returns; the next call must not enter while the previous operation is
-// still being torn down/finished inside AppleH16ANEInterface.
-static const useconds_t KRWANEOpSettleUS = 25 * 1000;
+// still being torn down/finished inside AppleH16ANEInterface. Kept small:
+// the Duo session bring-up performs one load per bulk-read window retarget,
+// and this sleep runs after every load and every unload, so 25 ms here
+// alone added ~40 s across the bring-up.
+static const useconds_t KRWANEOpSettleUS = 2 * 1000;
 static const NSTimeInterval KRWLoadAdmissionTimeout = 30.0;
 static const NSTimeInterval KRWCloneLoadTimeout = 60.0;
 static BOOL gKRWLoadJournalBuffered = NO;

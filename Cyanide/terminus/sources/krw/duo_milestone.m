@@ -663,13 +663,17 @@ static BOOL RCIsKernelPointer(uint64_t value) {
 
 static uint64_t RCPointerForAccess(uint64_t raw) {
     if (!raw) return 0;
-    /* Always strip the ptrauth/tag bits before the value is used as an
-     * address.  The old tag-tolerant RCIsKernelPointer let signed pointers
-     * such as 0xf0fffe019eff4580 through unchanged, and the following krw
-     * read then faulted at that signed address. */
     uint64_t canonical = RCCanonicalize(raw);
     if (!RCIsKernelPointer(canonical)) return 0;
-    return canonical;
+    /* On the 42-bit MIE layout bits 59:56 hold the allocation's MTE logical
+     * tag and the kernel dereferences autda results with that nibble intact.
+     * Returning only the canonical VA forces the tag to 0xf, so the next krw
+     * read tag-faults on any allocation whose tag is not 0xf (24A446 panic:
+     * read 0xfffffe187546d5a0, expected 0xfdfffe187546d5a0). Keep raw's tag
+     * nibble, exactly like Terminus DuoPointerForAccess / lara
+     * lara_mte_pac_pointer. Pre-MIE 39-bit VAs have no tag field. */
+    if (RCIsOldKernelVALayout()) return canonical;
+    return (canonical & ~kDuoTagMask) | (raw & kDuoTagMask);
 }
 
 BOOL RCDuoWorkerIsKernelPointer(uint64_t value) {
@@ -691,7 +695,11 @@ static uint64_t RCDecodeSMRPointer(uint64_t raw) {
         value &= ~0x1fULL;
     }
     uint64_t canonical = RCCanonicalize(value);
-    return canonical;
+    /* value/canonical only carry the low 42-bit VA; re-apply the MTE logical
+     * tag nibble from raw (Terminus DecodeDuoSMRPointer / lara
+     * ds_kreadsmrptr). */
+    if (RCIsOldKernelVALayout()) return canonical;
+    return (canonical & ~kDuoTagMask) | (raw & kDuoTagMask);
 }
 
 static BOOL RCReadPointer(uint64_t address, uint64_t *value,

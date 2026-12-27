@@ -23,6 +23,7 @@
 #import "kexploit/offsets.h"
 #import "kexploit/terminus_backend.h"
 #import "kexploit/terminus_duo_selftest.h"
+#import "terminus/sources/krw/duo_milestone.h"
 #import "kexploit/krw.h"
 #import "tweaks/sbcustomizer.h"
 #import "tweaks/location_services.h"
@@ -3642,6 +3643,47 @@ static void settings_destroy_springboard_remote_call_locked_internal(const char 
 static void settings_destroy_springboard_remote_call_locked(const char *reason)
 {
     settings_destroy_springboard_remote_call_locked_internal(reason, YES);
+}
+
+// mtefix16: Safe Detach — manual, opt-in release of the kept Duo session
+// WITHOUT removing applied tweaks. While the Duo session lives, SpringBoard's
+// oldest thread (SBWiFiManager callback thread) is parked at the 0x401 return
+// sentinel waiting for Cyanide's exception reply; if Cyanide dies first
+// (jetsam, swipe-kill) that thread is terminated at 0x401 and SpringBoard
+// resprings (SpringBoard-*.ips: pc=0x401, byProc exc handler, threadTriggered
+// "SBWiFiManager callback thread"). Stopping the session replies the pending
+// exception with the thread's original state, so SpringBoard runs clean and
+// the already-installed tweak hooks stay in its memory. Re-arming needs a
+// reboot once a run has rotated the thread_ro exception actions.
+static void settings_safe_detach_duo_session_async(void)
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!settings_try_claim_actions_lock("safe detach",
+                "[SETTINGS] Safe Detach blocked: another action is running.")) {
+            return;
+        }
+        @try {
+            BOOL detached = NO;
+            BOOL rebootNeeded = NO;
+            @synchronized (settings_rc_lock()) {
+                if (g_springboard_rc_ready && TerminusDuoRemoteCallSupported()) {
+                    settings_destroy_springboard_remote_call_locked_internal_ex("safe detach", YES, YES);
+                    detached = YES;
+                    rebootNeeded = TerminusDuoCleanupRequiresReboot();
+                }
+            }
+            if (detached) {
+                log_user("[OK] Safe Detach: SpringBoard's parked thread released; applied tweaks stay active. %s\n",
+                         rebootNeeded
+                             ? "Reboot the iPhone before the next Apply (the session retained SpringBoard's exception handler)."
+                             : "You can Apply again without rebooting.");
+            } else {
+                log_user("[WARN] Safe Detach: no Duo session to detach.\n");
+            }
+        } @finally {
+            settings_release_actions_lock();
+        }
+    });
 }
 
 // Time from scheduling the relaunch to the end of our cleanup: closing the
@@ -20638,11 +20680,16 @@ void cyanide_present_contact(UIViewController *host)
         if (indexPath.row == 0) {
             UIAlertController *ac = [UIAlertController
                 alertControllerWithTitle:@"Clean Up?"
-                                 message:@"Stops live SpringBoard sessions and closes local KRW state. The next Run will try recovery first."
+                                 message:@"Clean Up stops live SpringBoard sessions and closes local KRW state. Detach Only releases SpringBoard's parked thread but keeps applied tweaks running (reboot needed to re-arm)."
                           preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"Cancel"
                                                    style:UIAlertActionStyleCancel
                                                  handler:nil]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"Detach Only (Keep Tweaks)"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction *_) {
+                settings_safe_detach_duo_session_async();
+            }]];
             [ac addAction:[UIAlertAction actionWithTitle:@"Clean Up"
                                                    style:UIAlertActionStyleDestructive
                                                  handler:^(UIAlertAction *_) {

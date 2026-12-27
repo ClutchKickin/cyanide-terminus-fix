@@ -81,6 +81,7 @@ extern kern_return_t mach_vm_deallocate(task_t task, mach_vm_address_t addr, mac
 #import "TaskRop/Exception.h"   // round 21: excport lifecycle gate
 #import "kexploit/kutils.h"
 #import "utils/process.h"
+#import "utils/sandbox.h"   // mtefix18: 3rd-party app UI plist action (same unlock the file tweaks use)
 #import "LogViewController.h"
 #import "kexploit/persistence.h"
 #import "kexploit/machine_info.h"
@@ -3680,6 +3681,213 @@ static void settings_safe_detach_duo_session_async(void)
                              : "You can Apply again without rebooting.");
             } else {
                 log_user("[WARN] Safe Detach: no Duo session to detach.\n");
+            }
+        } @finally {
+            settings_release_actions_lock();
+        }
+    });
+}
+
+// mtefix18: "Force iPhone UI on 3rd-Party Apps" (userland utility action).
+//
+// With the MobileGestalt "iPadOS Interface" tweak the device reports the Pad
+// idiom, so third-party apps that ship an iPad UI draw it on this iPhone.
+// This action writes the per-app preference AppleUserInterfaceIdiom=0 into
+// each third-party app's own preferences plist
+// (<data container>/Library/Preferences/<bundleID>.plist); Restore removes
+// the key again. Nothing else in the plist is touched.
+//
+// Safety:
+//  - Userland file edit only. Uses the same sandbox unlock the other
+//    file-writing tweaks use (existing grant -> saved launchd token ->
+//    patch_sandbox_ext) and never touches SpringBoard, KRW/Duo state or the
+//    tweak-apply pipeline.
+//  - Only /var/mobile/Containers/Data/Application containers whose metadata
+//    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
+//    skipped, as is any container whose metadata or preferences plist cannot
+//    be parsed (another app's plist is never overwritten blindly).
+//  - Atomic binary-plist write; original owner/mode restored, new files get
+//    0600 mobile:mobile.
+//  - cfprefsd is deliberately NOT killed: this repo already retired that
+//    trick because SIGKILLing cfprefsd panicked 26.x devices while KRW was
+//    healthy (see nano_registry.m:926). The write lands the next time the
+//    app is launched; if a cached value survives, a respring/reboot shows it.
+static bool settings_app_ui_prepare_sandbox(void)
+{
+    if (check_sandbox_var_rw() == 0) return true;
+    if (krw_persistence_consume_launchd_root_file_token() &&
+        check_sandbox_var_rw() == 0) {
+        printf("[APPUI] sandbox ok via launchd root file token\n");
+        return true;
+    }
+    if (patch_sandbox_ext() == 0 && check_sandbox_var_rw() == 0) {
+        printf("[APPUI] sandbox ok via patch_sandbox_ext\n");
+        return true;
+    }
+    return false;
+}
+
+static NSData *settings_app_ui_read_metadata(NSString *path)
+{
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (data.length) return data;
+    // Same fallback FBAppContainers uses for metadata mobile cannot read.
+    return settings_root_read_file(path, 256 * 1024, NULL, NULL);
+}
+
+static void settings_third_party_app_ui_async(BOOL force)
+{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!settings_try_claim_actions_lock("3rd-party app UI",
+                "[APPUI] Another action is already running.")) {
+            return;
+        }
+        @try {
+            if (!settings_ensure_kexploit()) {
+                log_user("[FAIL] 3rd-Party App UI: kernel primitives were not acquired. Run the chain first.\n");
+                return;
+            }
+            if (!settings_app_ui_prepare_sandbox()) {
+                printf("[APPUI] could not unlock /private/var read/write\n");
+                log_user("[FAIL] 3rd-Party App UI: /private/var read/write sandbox access is still denied.\n");
+                return;
+            }
+
+            NSString *ownBundleID = [NSBundle mainBundle].bundleIdentifier ?: @"";
+            NSString *containersRoot = @"/private/var/mobile/Containers/Data/Application";
+            NSArray<NSString *> *uuids = [NSFileManager.defaultManager
+                contentsOfDirectoryAtPath:containersRoot error:nil];
+            if (!uuids) {
+                log_user("[FAIL] 3rd-Party App UI: could not list app data containers.\n");
+                return;
+            }
+
+            static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
+            NSUInteger patched = 0, already = 0, skipped = 0, failed = 0;
+
+            for (NSString *uuid in uuids) {
+                NSString *container = [containersRoot stringByAppendingPathComponent:uuid];
+                NSString *metaPath = [container stringByAppendingPathComponent:
+                    @".com.apple.mobile_container_manager.metadata.plist"];
+                NSData *metaData = settings_app_ui_read_metadata(metaPath);
+                if (!metaData.length) { skipped++; continue; }
+                id meta = [NSPropertyListSerialization propertyListWithData:metaData
+                                                                    options:0
+                                                                     format:NULL
+                                                                      error:NULL];
+                if (![meta isKindOfClass:NSDictionary.class]) { skipped++; continue; }
+                id ident = ((NSDictionary *)meta)[@"MCMMetadataIdentifier"];
+                if (![ident isKindOfClass:NSString.class] || [(NSString *)ident length] == 0) {
+                    skipped++;
+                    continue;
+                }
+                NSString *bundleID = ident;
+                if ([bundleID hasPrefix:@"com.apple."] ||
+                    [bundleID isEqualToString:ownBundleID] ||
+                    [bundleID containsString:@"/"] ||
+                    [bundleID containsString:@".."]) {
+                    skipped++;
+                    continue;
+                }
+
+                NSString *prefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
+                NSString *plistPath = [prefsDir stringByAppendingPathComponent:
+                    [bundleID stringByAppendingString:@".plist"]];
+                BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:plistPath];
+                NSMutableDictionary *plist = nil;
+                if (existed) {
+                    NSData *data = [NSData dataWithContentsOfFile:plistPath];
+                    id obj = data.length
+                        ? [NSPropertyListSerialization propertyListWithData:data
+                                                                    options:NSPropertyListMutableContainersAndLeaves
+                                                                     format:NULL
+                                                                      error:NULL]
+                        : nil;
+                    if (![obj isKindOfClass:NSMutableDictionary.class]) {
+                        printf("[APPUI] skip %s: preferences unreadable or not a dictionary\n",
+                               bundleID.UTF8String);
+                        skipped++;
+                        continue;
+                    }
+                    plist = (NSMutableDictionary *)obj;
+                } else {
+                    if (!force) { skipped++; continue; }   // nothing to restore
+                    plist = [NSMutableDictionary dictionary];
+                }
+
+                id current = plist[kIdiomKey];
+                if (force) {
+                    if ([current isKindOfClass:NSNumber.class] &&
+                        [(NSNumber *)current intValue] == 0) {
+                        already++;
+                        continue;
+                    }
+                    plist[kIdiomKey] = @(0);
+                } else {
+                    if (!current) { skipped++; continue; }
+                    [plist removeObjectForKey:kIdiomKey];
+                }
+
+                NSData *outData = [NSPropertyListSerialization dataWithPropertyList:plist
+                                                                             format:NSPropertyListBinaryFormat_v1_0
+                                                                            options:0
+                                                                              error:NULL];
+                if (!outData.length) { failed++; continue; }
+
+                struct stat before = {0};
+                BOOL hadFile = existed && (stat(plistPath.UTF8String, &before) == 0);
+                if (!existed) {
+                    [NSFileManager.defaultManager createDirectoryAtPath:prefsDir
+                                            withIntermediateDirectories:YES
+                                                             attributes:nil
+                                                                  error:NULL];
+                }
+                NSError *writeError = nil;
+                if (![outData writeToFile:plistPath options:NSDataWritingAtomic error:&writeError]) {
+                    printf("[APPUI] write %s failed: %s\n", bundleID.UTF8String,
+                           writeError ? writeError.description.UTF8String : "unknown");
+                    failed++;
+                    continue;
+                }
+                if (hadFile) {
+                    if (chown(plistPath.UTF8String, before.st_uid, before.st_gid) != 0) {
+                        printf("[APPUI] chown restore %s errno=%d\n", bundleID.UTF8String, errno);
+                    }
+                    if (chmod(plistPath.UTF8String, before.st_mode & 07777) != 0) {
+                        printf("[APPUI] chmod restore %s errno=%d\n", bundleID.UTF8String, errno);
+                    }
+                } else {
+                    if (chown(plistPath.UTF8String, getuid(), getgid()) != 0) {
+                        printf("[APPUI] chown new %s errno=%d\n", bundleID.UTF8String, errno);
+                    }
+                    if (chmod(plistPath.UTF8String, 0600) != 0) {
+                        printf("[APPUI] chmod new %s errno=%d\n", bundleID.UTF8String, errno);
+                    }
+                }
+                printf("[APPUI] %s %s (AppleUserInterfaceIdiom %s)\n",
+                       force ? "patched" : "restored", bundleID.UTF8String,
+                       force ? "= 0" : "removed");
+                patched++;
+            }
+
+            if (force) {
+                if (patched > 0) {
+                    log_user("[OK] Patched %lu 3rd-party apps to iPhone UI (AppleUserInterfaceIdiom=0)\n",
+                             (unsigned long)patched);
+                    log_user("[APPUI] Relaunch the patched apps (force-quit from the app switcher) to see iPhone UI. Already set: %lu, skipped: %lu, failed: %lu.\n",
+                             (unsigned long)already, (unsigned long)skipped, (unsigned long)failed);
+                } else {
+                    log_user("[WARN] 3rd-Party App UI: no apps were changed (already set: %lu, skipped: %lu, failed: %lu).\n",
+                             (unsigned long)already, (unsigned long)skipped, (unsigned long)failed);
+                }
+            } else {
+                if (patched > 0) {
+                    log_user("[OK] Restored default UI on %lu 3rd-party apps (removed AppleUserInterfaceIdiom)\n",
+                             (unsigned long)patched);
+                } else {
+                    log_user("[WARN] 3rd-Party App UI: no apps needed restoring (skipped: %lu, failed: %lu).\n",
+                             (unsigned long)skipped, (unsigned long)failed);
+                }
             }
         } @finally {
             settings_release_actions_lock();
@@ -16347,7 +16555,7 @@ UIViewController *settings_make_daemons_viewer(void)
             if (n == 0) return 0;
             return self.changelogExpanded ? n + 2 : 1;
         }
-        case RootSectionActions:        return 6;
+        case RootSectionActions:        return 7;
         case RootSectionTweakBundles:   return (NSInteger)self.tweakBundleRows.count;
         case RootSectionInDev:         return (NSInteger)self.inDevBundleRows.count;
         case RootSectionSystemBundles:  return (NSInteger)self.systemBundleRows.count;
@@ -19012,6 +19220,13 @@ void cyanide_present_contact(UIViewController *host)
             color  = UIColor.systemRedColor;
             cell.textLabel.text = @"Reset All Packages";
             cell.detailTextLabel.text = anyInstalledOrQueued ? nil : @"Nothing active";
+        } else if (indexPath.row == 6) {
+            // mtefix18: force iPhone UI on third-party apps (userland plist action).
+            rowEnabled = supported;
+            symbol = @"rectangle.portrait.on.rectangle.portrait.fill";
+            color  = UIColor.systemTealColor;
+            cell.textLabel.text = @"3rd-Party App UI";
+            cell.detailTextLabel.text = @"Force iPhone UI (AppleUserInterfaceIdiom=0)";
         } else {
             rowEnabled = YES;
             symbol = @"arrow.down.circle.fill";
@@ -20849,6 +21064,25 @@ void cyanide_present_contact(UIViewController *host)
             settings_present_controller(ac, self);
         } else if (indexPath.row == 4) {
             [[UpdateChecker shared] checkForUpdatesManuallyFrom:self];
+        } else if (indexPath.row == 6) {
+            UIAlertController *ac = [UIAlertController
+                alertControllerWithTitle:@"3rd-Party App UI (iPadOS Mode)"
+                                 message:@"Writes AppleUserInterfaceIdiom=0 into every third-party app's preferences plist so apps ask for the iPhone interface instead of the iPad one. Apple apps and Cyanide are skipped and existing preferences are kept. Relaunch the apps afterwards; Restore removes the key again. With the iPad interface off this has no visible effect."
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                   style:UIAlertActionStyleCancel
+                                                 handler:nil]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"Restore Default UI on 3rd-Party Apps"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction *_) {
+                settings_third_party_app_ui_async(NO);
+            }]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"Force iPhone UI on 3rd-Party Apps"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction *_) {
+                settings_third_party_app_ui_async(YES);
+            }]];
+            settings_present_controller(ac, self);
         }
     }
 

@@ -3716,16 +3716,212 @@ static void settings_safe_detach_duo_session_async(void)
 static bool settings_app_ui_prepare_sandbox(void)
 {
     if (check_sandbox_var_rw() == 0) return true;
-    if (krw_persistence_consume_launchd_root_file_token() &&
+    // mtefix20: on the Terminus backend no launchd root-file token is ever
+    // saved (KRW is never handed to launchd there), so skip that attempt and
+    // go straight to patch_sandbox_ext (routed to the iOS 27 token method).
+    if (!terminus_backend_is_active() &&
+        krw_persistence_consume_launchd_root_file_token() &&
         check_sandbox_var_rw() == 0) {
-        printf("[APPUI] sandbox ok via launchd root file token\n");
+        printf("[SANDBOX] ok via launchd root file token\n");
         return true;
     }
     if (patch_sandbox_ext() == 0 && check_sandbox_var_rw() == 0) {
-        printf("[APPUI] sandbox ok via patch_sandbox_ext\n");
+        printf("[SANDBOX] ok via patch_sandbox_ext\n");
         return true;
     }
     return false;
+}
+
+#pragma mark - mtefix20: Automatic pre-edit backups (Documents/Backups)
+
+// Every file this app edits on the user's behalf gets its original bytes
+// copied to <Documents>/Backups/<category>/<name> before the first edit, with
+// a manifest.plist in the same folder recording the original absolute path.
+// Backups are write-once: an existing backup is never overwritten, so Restore
+// always puts back the earliest original. Everything here is plain userland
+// file I/O after the caller has unlocked /private/var read/write.
+static NSString *settings_backup_safe_component(NSString *name)
+{
+    if (![name isKindOfClass:NSString.class] || name.length == 0) return @"file";
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|"];
+    NSString *safe = [[name componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+    if ([safe isEqualToString:@"."] || [safe isEqualToString:@".."]) safe = @"file";
+    if (safe.length > 120) safe = [safe substringToIndex:120];
+    return safe;
+}
+
+static NSString *settings_backup_category_path(NSString *category)
+{
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                                    NSUserDomainMask, YES);
+    NSString *root = docs.firstObject ?: NSHomeDirectory();
+    return [[root stringByAppendingPathComponent:@"Backups"]
+            stringByAppendingPathComponent:settings_backup_safe_component(category)];
+}
+
+static NSString *settings_backup_category_dir(NSString *category)
+{
+    NSString *dir = settings_backup_category_path(category);
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:NULL];
+    return dir;
+}
+
+static NSDictionary<NSString *, NSString *> *settings_backup_manifest(NSString *category)
+{
+    NSString *dir = settings_backup_category_path(category);
+    NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.plist"]];
+    if (!data.length) return @{};
+    id obj = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL];
+    if (![obj isKindOfClass:NSDictionary.class]) return @{};
+    NSMutableDictionary<NSString *, NSString *> *clean = [NSMutableDictionary dictionary];
+    [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+        if ([key isKindOfClass:NSString.class] && [value isKindOfClass:NSString.class]) {
+            clean[key] = value;
+        }
+    }];
+    return clean;
+}
+
+static BOOL settings_backup_write_manifest(NSString *category,
+                                           NSDictionary<NSString *, NSString *> *manifest)
+{
+    NSString *dir = settings_backup_category_dir(category);
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:manifest
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:NULL];
+    return data.length > 0 &&
+           [data writeToFile:[dir stringByAppendingPathComponent:@"manifest.plist"]
+                     options:NSDataWritingAtomic
+                       error:NULL];
+}
+
+static BOOL settings_backup_data_if_missing(NSData *original,
+                                            NSString *originPath,
+                                            NSString *category,
+                                            NSString *backupName)
+{
+    if (original.length == 0 || originPath.length == 0 || category.length == 0) return NO;
+    NSString *dir = settings_backup_category_dir(category);
+    NSString *safeName = settings_backup_safe_component(backupName);
+    NSString *backupPath = [dir stringByAppendingPathComponent:safeName];
+    NSDictionary<NSString *, NSString *> *manifest = settings_backup_manifest(category);
+    if (manifest[safeName] &&
+        [NSFileManager.defaultManager fileExistsAtPath:backupPath]) {
+        return YES;   // already saved; keep the earliest original
+    }
+    if (![original writeToFile:backupPath options:NSDataWritingAtomic error:NULL]) {
+        printf("[BACKUP] failed to save %s as Backups/%s/%s\n",
+               originPath.UTF8String, category.UTF8String, safeName.UTF8String);
+        return NO;
+    }
+    NSMutableDictionary<NSString *, NSString *> *updated = [manifest mutableCopy];
+    updated[safeName] = originPath;
+    if (!settings_backup_write_manifest(category, updated)) {
+        printf("[BACKUP] manifest write failed for Backups/%s\n", category.UTF8String);
+    }
+    printf("[BACKUP] saved %s -> Backups/%s/%s\n",
+           originPath.UTF8String, category.UTF8String, safeName.UTF8String);
+    return YES;
+}
+
+static BOOL settings_backup_file_if_missing(NSString *originPath,
+                                            NSString *category,
+                                            NSString *backupName)
+{
+    if (originPath.length == 0) return NO;
+    NSData *data = [NSData dataWithContentsOfFile:originPath];
+    if (data.length == 0) return NO;
+    return settings_backup_data_if_missing(data, originPath, category, backupName);
+}
+
+static NSUInteger settings_backup_count(NSString *category)
+{
+    return settings_backup_manifest(category).count;
+}
+
+// Restores every file recorded in <category>'s manifest from its saved
+// original bytes, keeping the existing owner and permissions of each file.
+static NSUInteger settings_backup_restore_category(NSString *category)
+{
+    NSDictionary<NSString *, NSString *> *manifest = settings_backup_manifest(category);
+    NSString *dir = settings_backup_category_dir(category);
+    NSUInteger restored = 0, failed = 0;
+    for (NSString *name in manifest) {
+        NSString *origin = manifest[name];
+        NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:name]];
+        if (data.length == 0) { failed++; continue; }
+        struct stat before = {0};
+        BOOL hadFile = (stat(origin.UTF8String, &before) == 0);
+        NSError *writeError = nil;
+        if (![data writeToFile:origin options:NSDataWritingAtomic error:&writeError]) {
+            printf("[BACKUP] restore %s failed: %s\n", origin.UTF8String,
+                   writeError ? writeError.description.UTF8String : "unknown");
+            failed++;
+            continue;
+        }
+        if (hadFile) {
+            chown(origin.UTF8String, before.st_uid, before.st_gid);
+            chmod(origin.UTF8String, before.st_mode & 07777);
+        }
+        printf("[BACKUP] restored %s\n", origin.UTF8String);
+        restored++;
+    }
+    if (restored > 0) {
+        log_user("[OK] Restored %lu file(s) from %s backups.\n",
+                 (unsigned long)restored, category.UTF8String);
+    } else if (manifest.count > 0) {
+        log_user("[WARN] Backups: nothing restored from %s (failed: %lu).\n",
+                 category.UTF8String, (unsigned long)failed);
+    }
+    return restored;
+}
+
+static void settings_backup_delete_category(NSString *category)
+{
+    NSString *dir = settings_backup_category_path(category);
+    [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+    printf("[BACKUP] deleted Backups/%s\n", category.UTF8String);
+}
+
+// Best-effort snapshot of the files the file-editing tweaks touch, taken
+// right before the tweak runs. The caller unlocks /private/var read/write
+// first; missing targets (or a failed unlock) are simply skipped.
+static void settings_backup_file_tweak_targets(NSString *category)
+{
+    static NSDictionary<NSString *, NSArray<NSString *> *> *targets = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        targets = @{
+            @"NanoRegistry": @[
+                @"/var/mobile/Library/Preferences/com.apple.nanoregistryd.plist",
+                @"/var/mobile/Library/Preferences/com.apple.NanoRegistry.plist",
+            ],
+            @"OTA": @[
+                @"/private/var/db/com.apple.xpc.launchd/disabled.plist",
+                @"/var/mobile/Library/Preferences/com.apple.softwareupdateservicesd.plist",
+                @"/var/mobile/Library/Preferences/com.apple.MobileSoftwareUpdate.plist",
+                @"/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+            ],
+            @"CallRecording": @[
+                @"/var/mobile/Library/CallServices/Greetings/default/StartDisclosureWithTone.m4a",
+                @"/var/mobile/Library/CallServices/Greetings/default/StopDisclosure.caf",
+            ],
+        };
+    });
+    NSArray<NSString *> *paths = targets[category];
+    if (paths.count == 0) return;
+    NSUInteger saved = 0;
+    for (NSString *path in paths) {
+        if (settings_backup_file_if_missing(path, category, path.lastPathComponent)) saved++;
+    }
+    if (saved > 0) {
+        printf("[BACKUP] %s targets: %lu file(s) present in Backups/%s\n",
+               category.UTF8String, (unsigned long)saved, category.UTF8String);
+    }
 }
 
 static NSData *settings_app_ui_read_metadata(NSString *path)
@@ -3764,7 +3960,7 @@ static void settings_third_party_app_ui_async(BOOL force)
             }
 
             static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
-            NSUInteger patched = 0, already = 0, skipped = 0, failed = 0;
+            NSUInteger patched = 0, already = 0, skipped = 0, failed = 0, backedUp = 0;
 
             for (NSString *uuid in uuids) {
                 NSString *container = [containersRoot stringByAppendingPathComponent:uuid];
@@ -3796,8 +3992,10 @@ static void settings_third_party_app_ui_async(BOOL force)
                     [bundleID stringByAppendingString:@".plist"]];
                 BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:plistPath];
                 NSMutableDictionary *plist = nil;
+                NSData *originalData = nil;
                 if (existed) {
                     NSData *data = [NSData dataWithContentsOfFile:plistPath];
+                    originalData = data;
                     id obj = data.length
                         ? [NSPropertyListSerialization propertyListWithData:data
                                                                     options:NSPropertyListMutableContainersAndLeaves
@@ -3827,6 +4025,16 @@ static void settings_third_party_app_ui_async(BOOL force)
                 } else {
                     if (!current) { skipped++; continue; }
                     [plist removeObjectForKey:kIdiomKey];
+                }
+
+                // mtefix20: keep the original bytes before the first edit of
+                // an existing app preferences plist, so Backups can put it
+                // back. New files have no original to save.
+                if (force && existed && originalData.length > 0) {
+                    NSUInteger beforeCount = settings_backup_count(@"AppUI");
+                    settings_backup_data_if_missing(originalData, plistPath, @"AppUI",
+                                                    [bundleID stringByAppendingString:@".plist"]);
+                    if (settings_backup_count(@"AppUI") > beforeCount) backedUp++;
                 }
 
                 NSData *outData = [NSPropertyListSerialization dataWithPropertyList:plist
@@ -3875,6 +4083,10 @@ static void settings_third_party_app_ui_async(BOOL force)
                 if (patched > 0) {
                     log_user("[OK] Patched %lu 3rd-party apps to iPhone UI (AppleUserInterfaceIdiom=0)\n",
                              (unsigned long)patched);
+                    if (backedUp > 0) {
+                        log_user("[OK] Saved %lu original app preferences plist(s) to Documents/Backups/AppUI.\n",
+                                 (unsigned long)backedUp);
+                    }
                     log_user("[APPUI] Relaunch the patched apps (force-quit from the app switcher) to see iPhone UI. Already set: %lu, skipped: %lu, failed: %lu.\n",
                              (unsigned long)already, (unsigned long)skipped, (unsigned long)failed);
                 } else {
@@ -5866,6 +6078,11 @@ static bool settings_apply_ota_disabled_body(BOOL disable)
         return false;
     }
 
+    // mtefix20: snapshot the target plists before the tweak writes them.
+    if (settings_app_ui_prepare_sandbox()) {
+        settings_backup_file_tweak_targets(@"OTA");
+    }
+
     bool ok = darksword_ota_set_disabled(disable);
 
     settings_notify_package_queue_changed_async();
@@ -6026,6 +6243,11 @@ static BOOL settings_apply_nano_registry_internal(BOOL apply, BOOL *cachePushedO
             return NO;
         }
 
+        // mtefix20: snapshot the target plists before the tweak writes them.
+        if (settings_app_ui_prepare_sandbox()) {
+            settings_backup_file_tweak_targets(@"NanoRegistry");
+        }
+
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
         bool ok;
         nano_registry_values values = {
@@ -6108,6 +6330,10 @@ BOOL settings_apply_call_recording_sound_disabled(BOOL disabled)
         if (!settings_ensure_kexploit()) {
             log_user("[CALLREC] Failed: kernel primitives were not acquired. Please try running chain again.\n");
             return NO;
+        }
+        // mtefix20: snapshot the disclosure sound files before the tweak replaces them.
+        if (settings_app_ui_prepare_sandbox()) {
+            settings_backup_file_tweak_targets(@"CallRecording");
         }
         return call_recording_sound_set_disabled(disabled) ? YES : NO;
     } @finally {
@@ -9344,6 +9570,130 @@ static BOOL settings_key_is_dark_tweak(NSString *key)
 static BOOL settings_key_affects_package_state(NSString *key)
 {
     return [settings_rc_backed_tweak_keys() containsObject:key];
+}
+
+#pragma mark - mtefix20: Tweak presets
+
+// A preset is a named snapshot of every tweak on/off switch, stored as
+// { name : { enabledKey : bool } } under one NSUserDefaults key. Loading a
+// preset only writes the same defaults a manual toggle writes and queues the
+// changed tweaks for the next Apply; it never starts the exploit, touches
+// kernel state or runs a live apply by itself.
+static NSString * const kSettingsTweakPresetsKey = @"TweakPresets";
+
+static NSString *settings_preset_trimmed_name(NSString *name)
+{
+    if (![name isKindOfClass:NSString.class]) return @"";
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 40) trimmed = [trimmed substringToIndex:40];
+    return trimmed;
+}
+
+// Canonical list of tweak enable keys: every SpringBoard-backed tweak key
+// (cleanup entries + rc-backed keys) plus any toggle package in the catalog
+// whose key is not in that list yet.
+static NSArray<NSString *> *settings_preset_keys(void)
+{
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableOrderedSet<NSString *> *set =
+            [NSMutableOrderedSet orderedSetWithArray:settings_rc_backed_tweak_keys()];
+        for (Package *p in [PackageCatalog allPackagesIncludingExperimental]) {
+            if (p.kind == PackageInstallKindToggle && p.enabledKey.length > 0) {
+                [set addObject:p.enabledKey];
+            }
+        }
+        keys = [set array];
+    });
+    return keys;
+}
+
+static NSDictionary<NSString *, NSNumber *> *settings_preset_snapshot(void)
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary<NSString *, NSNumber *> *snapshot = [NSMutableDictionary dictionary];
+    for (NSString *key in settings_preset_keys()) {
+        snapshot[key] = @([d boolForKey:key]);
+    }
+    return snapshot;
+}
+
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *settings_presets_load_all(void)
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    id raw = [d dictionaryForKey:kSettingsTweakPresetsKey];
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *out =
+        [NSMutableDictionary dictionary];
+    if (![raw isKindOfClass:NSDictionary.class]) return out;
+    [(NSDictionary *)raw enumerateKeysAndObjectsUsingBlock:^(id name, id values, BOOL *stop) {
+        if (![name isKindOfClass:NSString.class] || ![values isKindOfClass:NSDictionary.class]) return;
+        NSMutableDictionary<NSString *, NSNumber *> *clean = [NSMutableDictionary dictionary];
+        [(NSDictionary *)values enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *inner) {
+            if ([key isKindOfClass:NSString.class] && [value isKindOfClass:NSNumber.class]) {
+                clean[key] = @([(NSNumber *)value boolValue]);
+            }
+        }];
+        if (clean.count > 0) out[name] = [clean copy];
+    }];
+    return out;
+}
+
+static void settings_presets_store_all(NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *presets)
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (presets.count > 0) [d setObject:presets forKey:kSettingsTweakPresetsKey];
+    else [d removeObjectForKey:kSettingsTweakPresetsKey];
+    [d synchronize];
+}
+
+static NSUInteger settings_preset_enabled_count(NSDictionary<NSString *, NSNumber *> *values)
+{
+    NSUInteger enabled = 0;
+    for (NSNumber *value in values.allValues) {
+        if (value.boolValue) enabled++;
+    }
+    return enabled;
+}
+
+// Applies a saved preset: writes each changed switch and queues it exactly the
+// way toggleChanged: does, without live-applying anything. Returns the number
+// of switches changed, or NSNotFound when the preset does not exist.
+static NSUInteger settings_preset_apply(NSString *name)
+{
+    if (name.length == 0) return NSNotFound;
+    NSDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *presets = settings_presets_load_all();
+    NSDictionary<NSString *, NSNumber *> *values = presets[name];
+    if (values.count == 0) return NSNotFound;
+
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSUInteger changed = 0;
+    for (NSString *key in settings_preset_keys()) {
+        NSNumber *saved = values[key];
+        if (!saved) continue;
+        BOOL wanted = saved.boolValue;
+        BOOL current = [d boolForKey:key];
+        if (wanted == current) continue;
+        [d setBool:wanted forKey:key];
+        printf("[SETTINGS] preset %s: toggle %s=%d\n", name.UTF8String, key.UTF8String, wanted);
+        settings_note_package_configuration_changed(key);
+        if (settings_key_affects_package_state(key)) {
+            if (wanted) settings_mark_tweak_needs_apply(key);
+            else settings_mark_tweak_applied(key, NO);
+        }
+        changed++;
+    }
+    [d synchronize];
+    settings_notify_package_queue_changed_async();
+
+    NSUInteger enabled = 0;
+    for (NSString *key in settings_preset_keys()) {
+        if ([d boolForKey:key]) enabled++;
+    }
+    log_user("[OK] Preset \"%s\" loaded: %lu switch(es) changed, %lu tweak(s) enabled. Tap Apply Tweaks to run them.\n",
+             name.UTF8String, (unsigned long)changed, (unsigned long)enabled);
+    return changed;
 }
 
 // Repo sources switch. Turning it off stops repo JS already running in
@@ -14827,6 +15177,412 @@ BOOL settings_root_remove_xattr(NSString *path, const char *name, NSString **err
 
 @end
 
+#pragma mark - mtefix20: Tweak Presets
+
+@interface TweakPresetsViewController : UITableViewController
+@end
+
+@implementation TweakPresetsViewController
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = @"Tweak Presets";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 64.0;
+}
+
+- (NSArray<NSString *> *)sortedPresetNames
+{
+    return [[settings_presets_load_all() allKeys]
+        sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    if (section == 0) return 1;
+    NSInteger count = (NSInteger)[self sortedPresetNames].count;
+    return count > 0 ? count : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+    return section == 0 ? @"Save" : @"Saved Presets";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+    if (section == 0) {
+        return @"Saves the current on/off state of every tweak switch. Loading a preset sets those switches and queues enabled tweaks for the next Apply Tweaks; it never starts the exploit or changes kernel state.";
+    }
+    return @"Tap a preset to load it. Swipe left on a preset to delete it.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"preset"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"preset"];
+        cell.detailTextLabel.numberOfLines = 0;
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.userInteractionEnabled = YES;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+
+    if (indexPath.section == 0) {
+        cell.textLabel.text = @"Save Current Combo…";
+        cell.textLabel.textColor = self.view.tintColor ?: UIColor.systemBlueColor;
+        cell.detailTextLabel.text = @"Snapshot your current tweak switches under a name";
+        return cell;
+    }
+
+    NSArray<NSString *> *names = [self sortedPresetNames];
+    if (names.count == 0) {
+        cell.textLabel.text = @"No saved presets yet";
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.text = @"Tap Save Current Combo… above to create one.";
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.userInteractionEnabled = NO;
+        return cell;
+    }
+    NSString *name = names[indexPath.row];
+    NSDictionary<NSString *, NSNumber *> *values = [settings_presets_load_all() objectForKey:name];
+    NSUInteger enabled = settings_preset_enabled_count(values);
+    cell.textLabel.text = name;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu of %lu tweak(s) on · tap to load",
+                                 (unsigned long)enabled,
+                                 (unsigned long)settings_preset_keys().count];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    return indexPath.section == 1 && [self sortedPresetNames].count > 0;
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    if (editingStyle != UITableViewCellEditingStyleDelete) return;
+    NSArray<NSString *> *names = [self sortedPresetNames];
+    if (indexPath.row >= (NSInteger)names.count) return;
+    NSString *name = names[indexPath.row];
+    NSMutableDictionary *presets = settings_presets_load_all();
+    [presets removeObjectForKey:name];
+    settings_presets_store_all(presets);
+    printf("[SETTINGS] preset deleted: %s\n", name.UTF8String);
+    log_user("[SETTINGS] Preset \"%s\" deleted.\n", name.UTF8String);
+    [tableView reloadData];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0) {
+        [self promptSavePreset];
+        return;
+    }
+    NSArray<NSString *> *names = [self sortedPresetNames];
+    if (indexPath.row < (NSInteger)names.count) [self confirmLoadPreset:names[indexPath.row]];
+}
+
+- (void)showPresetAlertTitle:(NSString *)title message:(NSString *)message
+{
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                 message:message
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptSavePreset
+{
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Save Current Combo"
+                                                                 message:@"Name this tweak preset. Saving replaces a preset with the same name."
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"e.g. Daily Driver";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        NSString *name = settings_preset_trimmed_name(ac.textFields.firstObject.text);
+        if (name.length == 0) {
+            [weakSelf showPresetAlertTitle:@"Preset Not Saved"
+                                   message:@"Enter a name for this preset."];
+            return;
+        }
+        NSMutableDictionary *presets = settings_presets_load_all();
+        NSDictionary<NSString *, NSNumber *> *snapshot = settings_preset_snapshot();
+        NSUInteger enabled = settings_preset_enabled_count(snapshot);
+        BOOL replaced = presets[name] != nil;
+        presets[name] = snapshot;
+        settings_presets_store_all(presets);
+        printf("[SETTINGS] preset %s: %s (%lu tweaks on)\n", replaced ? "replaced" : "saved",
+               name.UTF8String, (unsigned long)enabled);
+        log_user("[OK] Preset \"%s\" %s (%lu tweak(s) on).\n", name.UTF8String,
+                 replaced ? "updated" : "saved", (unsigned long)enabled);
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)confirmLoadPreset:(NSString *)name
+{
+    NSDictionary<NSString *, NSNumber *> *values = [settings_presets_load_all() objectForKey:name];
+    NSUInteger enabled = settings_preset_enabled_count(values);
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Load \"%@\"?", name]
+                         message:[NSString stringWithFormat:@"Sets your tweak switches to this combo (%lu on) and queues enabled tweaks for the next Apply Tweaks. Nothing runs until you tap Apply.", (unsigned long)enabled]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Load" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        NSUInteger changed = settings_preset_apply(name);
+        if (changed == NSNotFound) {
+            [weakSelf showPresetAlertTitle:@"Preset Missing" message:@"That preset could not be read."];
+            return;
+        }
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - mtefix20: Backups
+
+@interface BackupsViewController : UITableViewController
+@end
+
+@implementation BackupsViewController
+
+- (NSArray<NSString *> *)categories
+{
+    return @[@"AppUI", @"NanoRegistry", @"OTA", @"CallRecording"];
+}
+
+- (NSArray<NSString *> *)fileTweakCategories
+{
+    return @[@"NanoRegistry", @"OTA", @"CallRecording"];
+}
+
+- (NSString *)titleForCategory:(NSString *)category
+{
+    if ([category isEqualToString:@"AppUI"]) return @"3rd-Party App UI preferences";
+    if ([category isEqualToString:@"NanoRegistry"]) return @"Watch Pairing (NanoRegistry)";
+    if ([category isEqualToString:@"OTA"]) return @"OTA Updates";
+    if ([category isEqualToString:@"CallRecording"]) return @"Call Recording sound";
+    return category;
+}
+
+- (NSUInteger)totalBackups
+{
+    NSUInteger total = 0;
+    for (NSString *category in [self categories]) total += settings_backup_count(category);
+    return total;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = @"Backups";
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 64.0;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    return section == 0 ? (NSInteger)[self categories].count : 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+    return section == 0 ? @"Restore" : @"Actions";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+    if (section == 0) {
+        return @"Backups live in Cyanide's Documents/Backups folder. Each file's original bytes are saved once before Cyanide first edits it; an existing backup is never overwritten. Tap a category to restore its originals — restoring needs kernel access, so run the chain first.";
+    }
+    return @"Back Up Targets Now saves copies of the NanoRegistry, OTA and Call Recording target files before the next apply. 3rd-Party App UI backups are saved automatically.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"backup"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"backup"];
+        cell.detailTextLabel.numberOfLines = 0;
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.userInteractionEnabled = YES;
+    cell.textLabel.textColor = UIColor.labelColor;
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+
+    if (indexPath.section == 0) {
+        NSArray<NSString *> *categories = [self categories];
+        NSString *category = categories[indexPath.row];
+        NSUInteger count = settings_backup_count(category);
+        cell.textLabel.text = [self titleForCategory:category];
+        if (count > 0) {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu backup(s) · tap to restore",
+                                         (unsigned long)count];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.detailTextLabel.text = @"No backups yet";
+            cell.textLabel.textColor = UIColor.tertiaryLabelColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.userInteractionEnabled = NO;
+        }
+        return cell;
+    }
+
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"Back Up File Tweak Targets Now";
+        cell.detailTextLabel.text = @"Saves copies of the NanoRegistry, OTA and Call Recording target files (needs kernel access)";
+        return cell;
+    }
+    NSUInteger total = [self totalBackups];
+    cell.textLabel.text = @"Delete All Backups";
+    cell.textLabel.textColor = total > 0 ? UIColor.systemRedColor : UIColor.tertiaryLabelColor;
+    cell.detailTextLabel.text = total > 0
+        ? [NSString stringWithFormat:@"Removes all %lu saved backup(s)", (unsigned long)total]
+        : @"No backups to delete";
+    cell.selectionStyle = total > 0 ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    cell.userInteractionEnabled = total > 0;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    __weak typeof(self) weakSelf = self;
+    if (indexPath.section == 0) {
+        NSArray<NSString *> *categories = [self categories];
+        NSString *category = categories[indexPath.row];
+        NSUInteger count = settings_backup_count(category);
+        if (count == 0) return;
+        UIAlertController *ac = [UIAlertController
+            alertControllerWithTitle:[NSString stringWithFormat:@"Restore \"%@\" Backups?", [self titleForCategory:category]]
+                             message:[NSString stringWithFormat:@"Writes %lu saved file(s) back to their original paths. Existing files keep their owner and permissions.", (unsigned long)count]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+            [weakSelf runRestoreCategories:@[category]];
+        }]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
+    if (indexPath.row == 0) {
+        [self runBackupTargetsNow];
+        return;
+    }
+    if ([self totalBackups] == 0) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Delete All Backups?"
+                                                                 message:@"Removes every saved backup file. Files already changed on the device are not touched."
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
+        for (NSString *category in [weakSelf categories]) settings_backup_delete_category(category);
+        log_user("[OK] Deleted all saved backups.\n");
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)reloadOnMain
+{
+    dispatch_async(dispatch_get_main_queue(), ^{ [self.tableView reloadData]; });
+}
+
+- (void)runRestoreCategories:(NSArray<NSString *> *)categories
+{
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!settings_try_claim_actions_lock("restore backups",
+                "[BACKUP] Another action is already running.")) {
+            return;
+        }
+        @try {
+            if (!settings_ensure_kexploit()) {
+                log_user("[FAIL] Backups: kernel primitives were not acquired. Run the chain first.\n");
+                return;
+            }
+            if (!settings_app_ui_prepare_sandbox()) {
+                log_user("[FAIL] Backups: /private/var read/write sandbox access is still denied.\n");
+                return;
+            }
+            NSUInteger restored = 0;
+            for (NSString *category in categories) {
+                restored += settings_backup_restore_category(category);
+            }
+            if (restored == 0) log_user("[WARN] Backups: nothing was restored.\n");
+        } @finally {
+            settings_release_actions_lock();
+            [weakSelf reloadOnMain];
+        }
+    });
+}
+
+- (void)runBackupTargetsNow
+{
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!settings_try_claim_actions_lock("back up tweak targets",
+                "[BACKUP] Another action is already running.")) {
+            return;
+        }
+        @try {
+            if (!settings_ensure_kexploit()) {
+                log_user("[FAIL] Backups: kernel primitives were not acquired. Run the chain first.\n");
+                return;
+            }
+            if (!settings_app_ui_prepare_sandbox()) {
+                log_user("[FAIL] Backups: /private/var read/write sandbox access is still denied.\n");
+                return;
+            }
+            NSUInteger before = 0, after = 0;
+            for (NSString *category in [self fileTweakCategories]) {
+                before += settings_backup_count(category);
+                settings_backup_file_tweak_targets(category);
+                after += settings_backup_count(category);
+            }
+            if (after > before) {
+                log_user("[OK] Backed up %lu file tweak target(s) to Documents/Backups.\n",
+                         (unsigned long)(after - before));
+            } else {
+                log_user("[WARN] Backups: no new file tweak targets were saved (already backed up or not present).\n");
+            }
+        } @finally {
+            settings_release_actions_lock();
+            [weakSelf reloadOnMain];
+        }
+    });
+}
+
+@end
+
 @implementation SettingsViewController
 
 // Init-watchdog wedge (RemoteCall.m): an injection deadlocked uninterruptibly
@@ -16556,7 +17312,7 @@ UIViewController *settings_make_daemons_viewer(void)
             if (n == 0) return 0;
             return self.changelogExpanded ? n + 2 : 1;
         }
-        case RootSectionActions:        return 7;
+        case RootSectionActions:        return 10;
         case RootSectionTweakBundles:   return (NSInteger)self.tweakBundleRows.count;
         case RootSectionInDev:         return (NSInteger)self.inDevBundleRows.count;
         case RootSectionSystemBundles:  return (NSInteger)self.systemBundleRows.count;
@@ -18984,6 +19740,82 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     [self presentViewController:vc animated:YES completion:nil];
 }
 
+// mtefix20: 1-tap "Export Logs" — bundles the latest Chain Log, the continuous
+// live log (+ its rotated previous file) and the KRW load journal from
+// Documents into one dated folder and hands the copies to the share sheet
+// (AirDrop, Files, Mail, ...). Read-only on the originals: everything is
+// copied to a temp folder first so the receiver gets stable snapshots.
+- (void)exportLogsFrom:(UIView *)sourceView
+{
+    log_live_flush();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [df stringFromDate:NSDate.date];
+    NSURL *dir = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"logs-export"];
+    [fm removeItemAtURL:dir error:nil];
+    [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSMutableArray<NSURL *> *items = [NSMutableArray array];
+    NSString *chainPath = log_most_recent_session_path();
+    if (chainPath.length && [fm fileExistsAtPath:chainPath]) {
+        NSURL *copy = [dir URLByAppendingPathComponent:
+            [NSString stringWithFormat:@"Cyanide-chain-%@.log", stamp]];
+        if ([fm copyItemAtURL:[NSURL fileURLWithPath:chainPath] toURL:copy error:nil]) [items addObject:copy];
+    }
+    if (docs) {
+        NSURL *live = [docs URLByAppendingPathComponent:@"live.log"];
+        NSURL *livePrevious = [docs URLByAppendingPathComponent:@"live.log.1"];
+        NSURL *journal = [docs URLByAppendingPathComponent:@"krw-load-journal.txt"];
+        if ([fm fileExistsAtPath:live.path]) {
+            NSURL *copy = [dir URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"Cyanide-live-%@.log", stamp]];
+            if ([fm copyItemAtURL:live toURL:copy error:nil]) [items addObject:copy];
+        }
+        if ([fm fileExistsAtPath:livePrevious.path]) {
+            NSURL *copyPrev = [dir URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"Cyanide-live-%@-previous.log", stamp]];
+            if ([fm copyItemAtURL:livePrevious toURL:copyPrev error:nil]) [items addObject:copyPrev];
+        }
+        if ([fm fileExistsAtPath:journal.path]) {
+            NSURL *copy = [dir URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"Cyanide-krw-load-journal-%@.txt", stamp]];
+            if ([fm copyItemAtURL:journal toURL:copy error:nil]) [items addObject:copy];
+        }
+    }
+
+    if (items.count == 0) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"No Logs Yet"
+                                                                     message:@"Use Cyanide once, then come back to export the logs."
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
+    NSString *appVersion = settings_app_version_string();
+    NSString *iosVersion = [UIDevice currentDevice].systemVersion ?: @"unknown";
+    struct utsname info; uname(&info);
+    NSString *machine = [NSString stringWithUTF8String:info.machine] ?: @"unknown";
+    NSString *summary = [NSString stringWithFormat:@"Cyanide exported logs\nCyanide %@ · iOS %@ · %@ · %lu file(s)",
+                         appVersion, iosVersion, machine, (unsigned long)items.count];
+    NSMutableArray *shareItems = [NSMutableArray arrayWithObject:summary];
+    [shareItems addObjectsFromArray:items];
+
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:shareItems
+                                                                     applicationActivities:nil];
+    UIPopoverPresentationController *popover = vc.popoverPresentationController;
+    if (popover) {
+        UIView *anchor = sourceView ?: self.view;
+        popover.sourceView = anchor;
+        popover.sourceRect = anchor.bounds;
+    }
+    [self presentViewController:vc animated:YES completion:nil];
+    printf("[SETTINGS] export logs: %lu file(s)\n", (unsigned long)items.count);
+}
+
 // Contact owner (zeroxjf) with the diagnostic log inline in the body. Build
 // info sits between the user's typing area at the top and the log dump
 // below, so the user just types above the signature and hits send.
@@ -19228,6 +20060,36 @@ void cyanide_present_contact(UIViewController *host)
             color  = UIColor.systemTealColor;
             cell.textLabel.text = @"3rd-Party App UI";
             cell.detailTextLabel.text = @"Force iPhone UI (AppleUserInterfaceIdiom=0)";
+        } else if (indexPath.row == 7) {
+            // mtefix20: named tweak combos (NSUserDefaults snapshots).
+            rowEnabled = supported;
+            symbol = @"square.stack.3d.up.fill";
+            color  = UIColor.systemIndigoColor;
+            cell.textLabel.text = @"Tweak Presets";
+            NSUInteger presetCount = settings_presets_load_all().count;
+            cell.detailTextLabel.text = presetCount > 0
+                ? [NSString stringWithFormat:@"%lu saved · save or load a tweak combo", (unsigned long)presetCount]
+                : @"Save and restore tweak combos";
+        } else if (indexPath.row == 8) {
+            // mtefix20: pre-edit backups under Documents/Backups.
+            rowEnabled = supported;
+            symbol = @"archivebox.fill";
+            color  = UIColor.systemBrownColor;
+            cell.textLabel.text = @"Backups";
+            NSUInteger backupCount = 0;
+            for (NSString *category in @[@"AppUI", @"NanoRegistry", @"OTA", @"CallRecording"]) {
+                backupCount += settings_backup_count(category);
+            }
+            cell.detailTextLabel.text = backupCount > 0
+                ? [NSString stringWithFormat:@"%lu saved backup(s) · restore originals", (unsigned long)backupCount]
+                : @"Auto-backup before file edits";
+        } else if (indexPath.row == 9) {
+            // mtefix20: bundle Chain Log + live log + KRW journal for sharing.
+            rowEnabled = YES;
+            symbol = @"square.and.arrow.up.circle.fill";
+            color  = UIColor.systemPinkColor;
+            cell.textLabel.text = @"Export Logs";
+            cell.detailTextLabel.text = @"Chain Log + live log + KRW journal";
         } else {
             rowEnabled = YES;
             symbol = @"arrow.down.circle.fill";
@@ -21084,6 +21946,19 @@ void cyanide_present_contact(UIViewController *host)
                 settings_third_party_app_ui_async(YES);
             }]];
             settings_present_controller(ac, self);
+        } else if (indexPath.row == 7) {
+            // mtefix20: named tweak combos.
+            TweakPresetsViewController *vc = [[TweakPresetsViewController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:vc animated:YES];
+        } else if (indexPath.row == 8) {
+            // mtefix20: pre-edit backups + restore.
+            BackupsViewController *vc = [[BackupsViewController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:vc animated:YES];
+        } else if (indexPath.row == 9) {
+            // mtefix20: 1-tap Export Logs share sheet.
+            [self exportLogsFrom:nil];
         }
     }
 

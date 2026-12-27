@@ -130,6 +130,15 @@ static bool sbx_find_extension(uint64_t set, const char *path, uint64_t *extOut)
 static int sbx_escape_tokens_var_rw(void) {
     if (check_sandbox_var_rw() == 0) return 0;
 
+    // mtefix20: fail closed. This walk reads kernel memory through the Terminus
+    // backend (terminus_backend_read -> krw_kreadbuf); without an active
+    // Terminus backend there is no validated KRW path here, so refuse instead
+    // of issuing reads on a stale or half-initialised primitive.
+    if (!terminus_backend_is_active()) {
+        printf("[SANDBOX] token escape: Terminus backend not active; refusing (fail closed)\n");
+        return -1;
+    }
+
     char resolved[PATH_MAX];
     NSString *temporary = [NSTemporaryDirectory() stringByStandardizingPath];
     const char *own = realpath(temporary.fileSystemRepresentation, resolved);

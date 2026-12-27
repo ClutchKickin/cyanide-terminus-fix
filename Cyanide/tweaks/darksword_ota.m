@@ -8,6 +8,7 @@
 #import "../TaskRop/RemoteCall.h"
 #import "../kexploit/kexploit_opa334.h"
 #import "../kexploit/persistence.h"
+#import "../kexploit/terminus_backend.h"
 #import "../kexploit/krw.h"
 #import "../kexploit/offsets.h"
 #import "../kexploit/vnode.h"
@@ -717,7 +718,12 @@ static bool ota_prepare_local_root_rw(void)
         return true;
     }
 
-    if (krw_persistence_consume_launchd_root_file_token() &&
+    // mtefix20: on the Terminus backend no launchd root-file token is ever
+    // saved (KRW is never handed to launchd there) and borrow_sandbox_ext is
+    // refused (H-06), so skip both attempts and go straight to
+    // patch_sandbox_ext (routed to the iOS 27 token method on Terminus).
+    if (!terminus_backend_is_active() &&
+        krw_persistence_consume_launchd_root_file_token() &&
         check_sandbox_var_rw() == 0) {
         printf("[OTA] launchd root file token allows /private/var read/write\n");
         return true;
@@ -726,6 +732,10 @@ static bool ota_prepare_local_root_rw(void)
     if (patch_sandbox_ext() == 0 && check_sandbox_var_rw() == 0) {
         printf("[OTA] sandbox root rw patch ok\n");
         return true;
+    }
+
+    if (terminus_backend_is_active()) {
+        return false;
     }
     printf("[OTA] sandbox root rw patch failed; trying extension donors\n");
 

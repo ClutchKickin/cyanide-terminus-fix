@@ -3429,6 +3429,35 @@ static pid_t settings_userspace_pid_named(const char *target)
     return found;
 }
 
+// Keep Alive for a live Duo SpringBoard session: DSKeepAlive owns the silent
+// zero-amplitude AVAudioPlayer loop (Playback + MixWithOthers, UIBackgroundModes
+// audio). A Duo general session leaves a SpringBoard thread parked in kernel
+// exception delivery; if iOS suspends Cyanide (audio no longer playing) that
+// thread stays frozen and SpringBoard is watchdog-killed / respringed. So the
+// audio loop must be confirmed playing at the two moments the session matters:
+// when the Duo session becomes ready (or is reused) and when Cyanide leaves the
+// foreground. Idempotent: ds_keepalive_apply_enabled(YES) returns immediately
+// when the player is already running.
+static void settings_arm_keepalive_for_duo_session(const char *why)
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (![d boolForKey:kSettingsKeepAlive]) {
+        log_user("[WARN] Keep Alive is off — a kept Duo session will not survive leaving the app.\n");
+        return;
+    }
+    ds_keepalive_apply_enabled(YES);
+    BOOL running = ds_keepalive_is_running();
+    printf("[SETTINGS] Keep Alive %s for Duo session (%s)\n",
+           running ? "playing" : "NOT playing", why ?: "?");
+    if (running) {
+        log_user("[APP] Keep Alive silent audio running (%s) — Duo session protected from suspension.\n",
+                 why ?: "?");
+    } else {
+        log_user("[WARN] Keep Alive silent audio is NOT playing (%s) — leaving the app can suspend Cyanide and freeze the Duo session.\n",
+                 why ?: "?");
+    }
+}
+
 static BOOL settings_ensure_springboard_remote_call_locked(void)
 {
     r_settle_set_mode((int)[[NSUserDefaults standardUserDefaults] integerForKey:kSettingsRemoteSettleMode]);
@@ -3447,6 +3476,7 @@ static BOOL settings_ensure_springboard_remote_call_locked(void)
                 printf("[SETTINGS] reusing live Duo SpringBoard session pid=%d\n", (int)sessionPid);
                 log_user("[SESSION] Reusing live Duo SpringBoard session (pid=%d) — no re-arm needed.\n",
                          (int)sessionPid);
+                settings_arm_keepalive_for_duo_session("reused session");
                 return YES;
             }
             printf("[SETTINGS] kept Duo session stale (live=%d session_pid=%d sb_pid=%d) — reopening\n",
@@ -3471,6 +3501,7 @@ static BOOL settings_ensure_springboard_remote_call_locked(void)
             settings_notify_remote_call_state_changed();
             log_user("[SESSION] Duo SpringBoard session opened (pid=%d)\n",
                      remote_call_current_pid());
+            settings_arm_keepalive_for_duo_session("session ready");
             return YES;
         }
         log_user("[SESSION] Duo SpringBoard session failed: %s\n",
@@ -7295,12 +7326,31 @@ void settings_application_did_enter_background(void)
         themerLiveNeeded ||
         settings_labels_running() ||   // iOS 17 Hide Labels loop needs the app kept alive
         ([d boolForKey:kSettingsLiveWPEnabled]      && g_springboard_rc_ready);
-    if (anyLiveLoopNeeded) {
+    // A kept Duo SpringBoard session (mtefix9) is a persistent user of the app
+    // staying alive: its general-session thread sits in the kernel exception
+    // dance on behalf of a parked SpringBoard thread. If iOS suspends Cyanide
+    // here, that thread freezes with it and SpringBoard is killed / resprings.
+    // So the silent Keep Alive audio must be confirmed playing on every
+    // backgrounding while the Duo session is held, even when no live tweak
+    // loop is configured.
+    BOOL duoSessionHeld =
+        TerminusDuoRemoteCallSupported() && g_springboard_rc_ready &&
+        TerminusDuoGeneralSessionActive();
+    if (duoSessionHeld) {
+        log_user("[APP] Leaving app with kept Duo session (pid=%d) — Keep Alive %s.\n",
+                 remote_call_current_pid(),
+                 ds_keepalive_is_running() ? "already playing" : "re-arming");
+    }
+    if (anyLiveLoopNeeded || duoSessionHeld) {
         if ([d boolForKey:kSettingsKeepAlive]) {
-            ds_keepalive_apply_enabled(YES);
-            settings_background_live_arm("entered background");
+            if (duoSessionHeld) {
+                settings_arm_keepalive_for_duo_session("entered background");
+            } else {
+                ds_keepalive_apply_enabled(YES);
+            }
+            if (anyLiveLoopNeeded) settings_background_live_arm("entered background");
         }
-        settings_begin_statbar_background_task_async("entered background");
+        if (anyLiveLoopNeeded) settings_begin_statbar_background_task_async("entered background");
     }
 
     if ([d boolForKey:kSettingsAxonLiteEnabled] && g_springboard_rc_ready) {

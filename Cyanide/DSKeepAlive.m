@@ -147,6 +147,8 @@ static BOOL ds_keepalive_arm_locked(void)
     return YES;
 }
 
+static void ds_keepalive_grace_end(const char *reason);
+
 static void ds_keepalive_revive(NSString *reason)
 {
     @synchronized (ds_keepalive_lock()) {
@@ -154,6 +156,9 @@ static void ds_keepalive_revive(NSString *reason)
         if (gKeepAlivePlayer && gKeepAlivePlayer.isPlaying) return;
         if (ds_keepalive_arm_locked()) {
             log_user("[APP] Keep Alive revived (%s).\n", reason.UTF8String);
+            // Audio is playing again, so the interruption grace is no longer
+            // needed; release it now instead of waiting for the window.
+            ds_keepalive_grace_end("keep alive resumed");
         } else {
             log_user("[WARN] Keep Alive revive failed (%s); StatBar updates may pause until app foreground.\n",
                      reason.UTF8String);
@@ -222,8 +227,17 @@ static void ds_keepalive_grace_begin(void)
         @synchronized (ds_keepalive_lock()) {
             if (!gKeepAliveRunning) return;
             if (gKeepAliveGraceTask != UIBackgroundTaskInvalid) {
-                log_user("[APP] Interruption grace already held; window unchanged.\n");
-                return;
+                // A new interruption began while a window was already held
+                // (e.g. Siri, then a video starts playing): release the old
+                // task and open a fresh 25 s window from this interruption,
+                // so overlapping interruptions get a full window from their
+                // latest start. Our own timer and iOS's expiration handler
+                // still guarantee the task is always ended.
+                UIBackgroundTaskIdentifier previous = gKeepAliveGraceTask;
+                gKeepAliveGraceTask = UIBackgroundTaskInvalid;
+                gKeepAliveGraceGeneration++;
+                [[UIApplication sharedApplication] endBackgroundTask:previous];
+                log_user("[APP] Interruption grace restarted for a new interruption.\n");
             }
             UIApplication *app = [UIApplication sharedApplication];
             __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
@@ -279,6 +293,10 @@ static void ds_keepalive_revive_with_retry(NSString *reason, int attemptsLeft)
         if (gKeepAlivePlayer && gKeepAlivePlayer.isPlaying) return;
         if (ds_keepalive_arm_locked()) {
             log_user("[APP] Keep Alive revived (%s).\n", reason.UTF8String);
+            // Audio is actually playing again: only now is the interruption
+            // grace no longer needed. If a second interruption is still
+            // active the revive fails and the window keeps running.
+            ds_keepalive_grace_end("keep alive resumed");
             settings_background_live_arm("Keep Alive resumed");
             return;
         }
@@ -324,7 +342,10 @@ static void ds_keepalive_install_observers_once(void)
             log_user("[APP] Audio interruption ended (options=%lu, keepAlive=%d).\n",
                      (unsigned long)optionNum.unsignedIntegerValue,
                      ds_keepalive_is_running() ? 1 : 0);
-            ds_keepalive_grace_end("interruption ended");
+            // Do NOT end the grace here: with overlapping interruptions iOS can
+            // report an end while another interruption is still active. The
+            // grace is released by the revive-success path below, or by the
+            // 25 s timer / foreground / disable, whichever comes first.
             // iOS posts this when the interrupting audio finishes (call hung up,
             // Siri dismissed, alarm dismissed). Reactivate even if the OS didn't
             // set AVAudioSessionInterruptionOptionShouldResume — silent keepalive

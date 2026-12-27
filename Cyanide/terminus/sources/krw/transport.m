@@ -10,10 +10,16 @@
 #import <unistd.h>
 
 static NSString *const KRWTransportErrorDomain = @"com.0xjohnny.krw.transport";
-static const NSUInteger KRWLoadRetryLimit = 5;
+static const NSUInteger KRWLoadRetryLimit = 10;
 static const NSUInteger KRWPendingUnloadHighWater = 4;
 static const useconds_t KRWLoadRetryDelayUS = 400 * 1000;
 static const int64_t KRWUnloadDelayNS = 1500 * NSEC_PER_MSEC;
+static const NSTimeInterval KRWLoadRetryDrainTimeout = 5.0;
+// Minimum gap between two ANE client operations (load or unload). The H18
+// driver keeps finishing a submitted request after the user-space call
+// returns; the next call must not enter while the previous operation is
+// still being torn down/finished inside AppleH16ANEInterface.
+static const useconds_t KRWANEOpSettleUS = 25 * 1000;
 static const NSTimeInterval KRWLoadAdmissionTimeout = 30.0;
 static const NSTimeInterval KRWCloneLoadTimeout = 60.0;
 static BOOL gKRWLoadJournalBuffered = NO;
@@ -441,6 +447,9 @@ static BOOL KRWDirectLoadClonedModel(
     NSMutableArray *_heldObjects;
     dispatch_queue_t _cleanupQueue;
     NSLock *_loadAdmissionLock;
+    // Serializes the actual ANE client calls (load and unload) and holds the
+    // post-call settle gap. Never held across a drain wait or a retry sleep.
+    NSLock *_aneOpLock;
     NSCondition *_unloadCondition;
     NSUInteger _pendingUnloads;
     NSUInteger _unloadFailureCount;
@@ -605,6 +614,8 @@ static BOOL KRWDirectLoadClonedModel(
             "com.0xjohnny.krw.ane-cleanup", DISPATCH_QUEUE_SERIAL);
         _loadAdmissionLock = [NSLock new];
         _loadAdmissionLock.name = @"com.0xjohnny.krw.ane-load-admission";
+        _aneOpLock = [NSLock new];
+        _aneOpLock.name = @"com.0xjohnny.krw.ane-op";
         _unloadCondition = [NSCondition new];
         _unloadCondition.name = @"com.0xjohnny.krw.ane-unloads";
         _pendingUnloads = 0;
@@ -634,30 +645,27 @@ static BOOL KRWDirectLoadClonedModel(
         NSString *failure = nil;
         NSString *journalLine = nil;
         @try {
-            @synchronized (self) {
+            [_aneOpLock lock];
+            @try {
                 unloaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
                                       NSError **))objc_msgSend)(
                     _client, _unloadSelector, ticket.model, ticket.options,
                     _qos, &unloadError);
                 handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
                     ticket.model, _handleSelector);
-                journalLine = [NSString stringWithFormat:
-                    @"UNLOAD seq=%lu tag=%@ reason=%@ success=%d handle_after=%llu error=%@",
-                    (unsigned long)ticket.sequence, ticket.tag, reason,
-                    unloaded, handleAfter, KRWErrorChain(unloadError)];
-                if (handleAfter == 0) {
-                    KRWRemoveHeldObject(_heldObjects, ticket.url);
-                    KRWRemoveHeldObject(_heldObjects, ticket.model);
-                    KRWRemoveHeldObject(_heldObjects, ticket.options);
-                    KRWRemoveHeldObject(_heldObjects, ticket.data);
-                    [[NSFileManager defaultManager] removeItemAtURL:ticket.url
-                                                              error:nil];
-                } else {
-                    failure = [NSString stringWithFormat:
-                        @"unload seq=%lu tag=%@ left handle %llu (%@)",
-                        (unsigned long)ticket.sequence, ticket.tag, handleAfter,
-                        KRWErrorChain(unloadError)];
-                }
+                usleep(KRWANEOpSettleUS);
+            } @finally {
+                [_aneOpLock unlock];
+            }
+            journalLine = [NSString stringWithFormat:
+                @"UNLOAD seq=%lu tag=%@ reason=%@ success=%d handle_after=%llu error=%@",
+                (unsigned long)ticket.sequence, ticket.tag, reason,
+                unloaded, handleAfter, KRWErrorChain(unloadError)];
+            if (handleAfter != 0) {
+                failure = [NSString stringWithFormat:
+                    @"unload seq=%lu tag=%@ left handle %llu (%@)",
+                    (unsigned long)ticket.sequence, ticket.tag, handleAfter,
+                    KRWErrorChain(unloadError)];
             }
         } @catch (NSException *exception) {
             failure = [NSString stringWithFormat:
@@ -665,17 +673,29 @@ static BOOL KRWDirectLoadClonedModel(
                 (unsigned long)ticket.sequence, ticket.tag,
                 exception.description ?: @"unknown exception"];
             journalLine = failure;
-        } @finally {
-            [condition lock];
-            if (failure.length) {
-                ++_unloadFailureCount;
-                _lastUnloadFailure = [failure copy];
-            }
-            if (_pendingUnloads != 0) --_pendingUnloads;
-            [condition broadcast];
-            [condition unlock];
         }
+        // The ANE call itself is over: retire the pending slot before the
+        // held-object bookkeeping below, which needs @synchronized (self) and
+        // can be waiting behind a load that is draining pending unloads.
+        [condition lock];
+        if (failure.length) {
+            ++_unloadFailureCount;
+            _lastUnloadFailure = [failure copy];
+        }
+        if (_pendingUnloads != 0) --_pendingUnloads;
+        [condition broadcast];
+        [condition unlock];
         if (journalLine) KRWAppendLoadJournal(journalLine);
+        if (handleAfter == 0) {
+            @synchronized (self) {
+                KRWRemoveHeldObject(_heldObjects, ticket.url);
+                KRWRemoveHeldObject(_heldObjects, ticket.model);
+                KRWRemoveHeldObject(_heldObjects, ticket.options);
+                KRWRemoveHeldObject(_heldObjects, ticket.data);
+                [[NSFileManager defaultManager] removeItemAtURL:ticket.url
+                                                          error:nil];
+            }
+        }
     }
 }
 
@@ -1170,10 +1190,16 @@ static BOOL KRWDirectLoadClonedModel(
                     (unsigned long)_sequence, (unsigned long)attempt,
                     (unsigned long)KRWLoadRetryLimit, tag, filename]);
                 @try {
-                    loaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
-                                        NSError **))objc_msgSend)(
-                        _client, _loadSelector, model, options, _qos,
-                        &loadError);
+                    [_aneOpLock lock];
+                    @try {
+                        loaded = ((BOOL (*)(id, SEL, id, id, unsigned int,
+                                            NSError **))objc_msgSend)(
+                            _client, _loadSelector, model, options, _qos,
+                            &loadError);
+                        usleep(KRWANEOpSettleUS);
+                    } @finally {
+                        [_aneOpLock unlock];
+                    }
                 } @catch (NSException *exception) {
                     caught = exception;
                 }
@@ -1197,6 +1223,28 @@ static BOOL KRWDirectLoadClonedModel(
                     !KRWIsTransientResourceError(loadError) ||
                     attempt == KRWLoadRetryLimit) {
                     break;
+                }
+                // The ANE refuses new program instances while earlier ones
+                // are still inside their post-load unload window
+                // (KRWUnloadDelayNS = 1.5 s). Sleeping through the retry
+                // budget without letting our own delayed unloads run burns
+                // all attempts on 18,2/24A446. Wait for the pending unloads
+                // to finish first (they no longer need @synchronized(self)
+                // for the ANE call, so they can complete while this thread
+                // holds it).
+                NSUInteger pendingUnloads = 0;
+                [_unloadCondition lock];
+                pendingUnloads = _pendingUnloads;
+                [_unloadCondition unlock];
+                if (pendingUnloads > 0) {
+                    NSError *drainError = nil;
+                    KRWAppendLoadJournal([NSString stringWithFormat:
+                        @"RETRY_DRAIN seq=%lu tag=%@ pending_unloads=%lu timeout_ms=%llu",
+                        (unsigned long)_sequence, tag,
+                        (unsigned long)pendingUnloads,
+                        (unsigned long long)(KRWLoadRetryDrainTimeout * 1000.0)]);
+                    (void)[self drainPendingUnloadsWithTimeout:
+                        KRWLoadRetryDrainTimeout error:&drainError];
                 }
                 KRWAppendLoadJournal([NSString stringWithFormat:
                     @"RETRY seq=%lu completed_attempt=%lu next_attempt=%lu delay_ms=%u reason=no-ane-resources",

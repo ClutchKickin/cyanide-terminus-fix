@@ -5,9 +5,31 @@
 #import <fcntl.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
+#import <stdarg.h>
 #import <stdio.h>
+#import <string.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
+
+extern void log_user(const char *fmt, ...) __attribute__((weak));
+
+static void KRWTransportLog(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+static void KRWTransportLog(const char *fmt, ...) {
+    char line[512];
+    va_list args;
+    va_start(args, fmt);
+    int length = vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    if (length <= 0) return;
+    fputs(line, stderr);
+    fflush(stderr);
+    size_t used = strlen(line);
+    while (used > 0 && (line[used - 1] == '\n' || line[used - 1] == '\r')) {
+        line[--used] = '\0';
+    }
+    if (used && log_user) log_user("[DUO] %s\n", line);
+}
 
 static NSString *const KRWTransportErrorDomain = @"com.0xjohnny.krw.transport";
 static const NSUInteger KRWLoadRetryLimit = 10;
@@ -776,7 +798,7 @@ static BOOL KRWDirectLoadClonedModel(
     NSCondition *condition = nil;
     @synchronized (self) {
         if (!_started) {
-            fprintf(stderr,
+            KRWTransportLog(
                 "KRW TRANSPORT QUIESCE state=done started=0 pending=0 failures=0 drained=0\n");
             return YES;
         }
@@ -796,7 +818,7 @@ static BOOL KRWDirectLoadClonedModel(
         @"DRAIN_BEGIN pending=%lu failures=%lu timeout_ms=%llu",
         (unsigned long)initialPending, (unsigned long)initialFailures,
         (unsigned long long)(timeout * 1000.0)]);
-    fprintf(stderr,
+    KRWTransportLog(
         "KRW TRANSPORT QUIESCE state=begin pending=%lu failures=%lu timeout_ms=%llu\n",
         (unsigned long)initialPending, (unsigned long)initialFailures,
         (unsigned long long)(timeout * 1000.0));
@@ -811,7 +833,7 @@ static BOOL KRWDirectLoadClonedModel(
             NSString *message = [NSString stringWithFormat:
                 @"ANE unload drain timed out with %lu pending and %lu failures",
                 (unsigned long)pending, (unsigned long)failures];
-            fprintf(stderr,
+            KRWTransportLog(
                 "KRW TRANSPORT QUIESCE state=timeout pending=%lu failures=%lu\n",
                 (unsigned long)pending, (unsigned long)failures);
             if (error) *error = KRWTransportError(8, message);
@@ -831,13 +853,13 @@ static BOOL KRWDirectLoadClonedModel(
             (unsigned long)failures,
             lastFailure.length ? @": " : @"",
             lastFailure ?: @""];
-        fprintf(stderr,
+        KRWTransportLog(
             "KRW TRANSPORT QUIESCE state=failed pending=0 failures=%lu error=%s\n",
             (unsigned long)failures, message.UTF8String ?: "unknown");
         if (error) *error = KRWTransportError(9, message);
         return NO;
     }
-    fprintf(stderr,
+    KRWTransportLog(
         "KRW TRANSPORT QUIESCE state=done pending=0 failures=0 drained=%lu\n",
         (unsigned long)initialPending);
     return YES;
@@ -861,7 +883,7 @@ static BOOL KRWDirectLoadClonedModel(
     NSUInteger initialPending = _pendingUnloads;
     BOOL waited = initialPending >= KRWPendingUnloadHighWater;
     if (waited) {
-        fprintf(stderr,
+        KRWTransportLog(
             "KRW TRANSPORT THROTTLE state=begin pending=%lu limit=%lu timeout_ms=%llu\n",
             (unsigned long)initialPending,
             (unsigned long)KRWPendingUnloadHighWater,
@@ -877,7 +899,7 @@ static BOOL KRWDirectLoadClonedModel(
                 [NSString stringWithFormat:
                     @"ANE load admission timed out with %lu pending unloads",
                     (unsigned long)pending]);
-            fprintf(stderr,
+            KRWTransportLog(
                 "KRW TRANSPORT THROTTLE state=timeout pending=%lu limit=%lu\n",
                 (unsigned long)pending,
                 (unsigned long)KRWPendingUnloadHighWater);
@@ -897,7 +919,7 @@ static BOOL KRWDirectLoadClonedModel(
         return NO;
     }
     if (waited) {
-        fprintf(stderr,
+        KRWTransportLog(
             "KRW TRANSPORT THROTTLE state=done pending=%lu limit=%lu\n",
             (unsigned long)pending,
             (unsigned long)KRWPendingUnloadHighWater);

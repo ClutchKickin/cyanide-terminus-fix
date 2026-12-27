@@ -7057,6 +7057,9 @@ static BOOL RCSetExceptionPortWithTRODance(
         if (!RCDuoWorkerIOTROBegin(gRCDuoWorkerIO, &plan, error))
             goto cleanup;
         RCLog(logger, @"RC DUO IO phase=owner-store state=done mode=queued-worker");
+        RCLog(logger,
+            @"RC DUO IO phase=helper-resume state=begin helper=0x%016llx",
+            helperThread);
         kr = thread_resume(helperMach);
         if (kr != KERN_SUCCESS) {
             if (error) *error = RCError(50, [NSString stringWithFormat:
@@ -7064,12 +7067,26 @@ static BOOL RCSetExceptionPortWithTRODance(
             goto cleanup;
         }
         helperResumed = YES;
+        RCLog(logger,
+            @"RC DUO IO phase=helper-resume state=done kr=0x%x", kr);
         RCDuoTROResult workerResult = {0};
+        RCLog(logger, @"RC DUO IO phase=tro-finish state=begin");
         BOOL scriptPassed = RCDuoWorkerIOTROFinish(
             gRCDuoWorkerIO, &workerResult, error);
         BOOL ownerless = (workerResult.flags & RCDuoTROResultOwnerless) != 0;
         BOOL quiesced = (workerResult.flags & RCDuoTROResultQuiesced) != 0;
-        if (!ownerless || !quiesced) goto cleanup;
+        RCLog(logger,
+            @"RC DUO IO phase=tro-finish state=done passed=%d ownerless=%d quiesced=%d phase=%u flags=0x%x error=%@",
+            scriptPassed, ownerless, quiesced, workerResult.phase,
+            workerResult.flags,
+            (error && *error) ? ((*error).localizedDescription ?: @"unknown") :
+                                @"none");
+        if (!ownerless || !quiesced) {
+            RCLog(logger,
+                @"RC DUO IO phase=tro-finish state=incomplete ownerless=%d quiesced=%d phase=%u flags=0x%x",
+                ownerless, quiesced, workerResult.phase, workerResult.flags);
+            goto cleanup;
+        }
         if (dummyMutexSafe) *dummyMutexSafe = YES;
         if (actionsMayBeInstalled)
             *actionsMayBeInstalled =
@@ -7248,6 +7265,10 @@ static BOOL RCSetExceptionPortWithTRODance(
         troSlot, kernelSP, (uint64_t)masks, exceptionPort);
 
 cleanup:
+    RCLog(logger,
+        @"RC DUO IO phase=cleanup helper_resumed=%d dummy_locked=%d mutex_safe=%d success=%d",
+        helperResumed, dummyLocked,
+        dummyMutexSafe ? (*dummyMutexSafe ? 1 : 0) : -1, success);
     if (readSessionOpen) {
         NSError *sessionError = nil;
         if (!RCReadSessionEnd(&sessionError, @"TRO setup cleanup")) {

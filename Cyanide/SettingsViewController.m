@@ -452,6 +452,7 @@ NSString * const kSettingsRemoteSettleMode  = @"RemoteSettleMode";
 NSString * const kSettingsAutoRunKexploit    = @"AutoRunKexploit";
 NSString * const kSettingsRunPatchSandboxExt = @"RunPatchSandboxExt";
 NSString * const kSettingsKeepAlive          = @"KeepAlive";
+NSString * const kSettingsAutoDetachAfterApply = @"AutoDetachAfterApply";
 
 NSString * const kSettingsSBCEnabled    = @"SBCEnabled";
 NSString * const kSettingsSBCDockIcons  = @"SBCDockIcons";
@@ -9759,6 +9760,7 @@ void settings_register_defaults(void)
         kSettingsRemoteSettleMode:   @2,
         kSettingsRunPatchSandboxExt: @NO,
         kSettingsKeepAlive:          @YES,
+        kSettingsAutoDetachAfterApply: @NO,
 
         kSettingsSBCEnabled:    @NO,
         kSettingsSBCDockIcons:  @(kSBCDefaultDockIcons),
@@ -11193,21 +11195,32 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (!settings_has_persistent_springboard_remote_call_user()) {
                 BOOL closedNonLiveRemoteCall = NO;
                 BOOL keptDuoSession = NO;
+                BOOL autoDetachedDuoSession = NO;
                 settings_stage_open("SpringBoard channel teardown");
                 @synchronized (settings_rc_lock()) {
                     if (!settings_has_persistent_springboard_remote_call_user() &&
                         g_springboard_rc_ready) {
                         if (TerminusDuoRemoteCallSupported() &&
                             TerminusDuoGeneralSessionActive()) {
-                            // Persistent Duo session: keep the general session alive
-                            // across Apply runs while Cyanide stays open. SpringBoard
-                            // stays parked at its 0x401 return sentinel and the worker
-                            // read session (the ANE bulk read session) stays open, so
-                            // the next Apply reuses it directly (no TRO re-arm, no ANE
-                            // handover) instead of tearing it down and needing a reboot.
-                            // Clean Up / Respring / termination still close it through
-                            // settings_destroy_springboard_remote_call_*.
-                            keptDuoSession = YES;
+                            if ([NSUserDefaults.standardUserDefaults boolForKey:kSettingsAutoDetachAfterApply]) {
+                                // mtefix17: opt-in daily-driver mode — run the
+                                // exact Detach Only (preserveApplied) stop path
+                                // right after the batch so the parked SpringBoard
+                                // thread is released and Cyanide can be closed
+                                // with zero respring risk. Tweaks stay applied.
+                                settings_destroy_springboard_remote_call_locked_internal_ex("auto-detach after apply", YES, YES);
+                                autoDetachedDuoSession = YES;
+                            } else {
+                                // Persistent Duo session: keep the general session alive
+                                // across Apply runs while Cyanide stays open. SpringBoard
+                                // stays parked at its 0x401 return sentinel and the worker
+                                // read session (the ANE bulk read session) stays open, so
+                                // the next Apply reuses it directly (no TRO re-arm, no ANE
+                                // handover) instead of tearing it down and needing a reboot.
+                                // Clean Up / Respring / termination still close it through
+                                // settings_destroy_springboard_remote_call_*.
+                                keptDuoSession = YES;
+                            }
                         } else {
                             // Closing the synthetic-call channel does not undo
                             // one-shot SpringBoard patches like SBCustomizer's
@@ -11225,6 +11238,8 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                 if (closedNonLiveRemoteCall) {
                     kadjust32_report("SpringBoard session");
                     log_user("[OK] SpringBoard channel released — no persistent hooks.\n");
+                } else if (autoDetachedDuoSession) {
+                    log_user("[OK] Auto-detach: SpringBoard's parked thread released; applied tweaks stay active. Reboot before the next Apply.\n");
                 } else if (keptDuoSession) {
                     log_user("[OK] Duo SpringBoard session kept alive (pid=%d) — the next Apply reuses it.\n",
                              remote_call_current_pid());
@@ -15282,6 +15297,8 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
            @"subtitle": @"With saved kernel access, activating or deactivating a tweak in the Installer applies just that tweak at once instead of adding it to the queue. Without kernel access, and for OTA, Hide Home Bar and repo tweaks, the queue works as before." },
         @{ @"key": kSettingsKeepAlive,          @"title": @"Keep app alive in background",
            @"subtitle": @"Required for app-driven live tweaks to persist while minimized, including StatBar receiving fresh live data." },
+        @{ @"key": kSettingsAutoDetachAfterApply, @"title": @"Auto-detach after Apply",
+           @"subtitle": @"After a successful Apply, releases SpringBoard's parked thread automatically (tweaks stay active) so Cyanide can be closed without respring risk. Re-arming needs a reboot." },
     ];
     // A18/M4-only options (exploit path, interleave, shaping, bounded) are
     // meaningless on other hardware -- pe_v1 standard geometry always runs there.
@@ -16330,7 +16347,7 @@ UIViewController *settings_make_daemons_viewer(void)
             if (n == 0) return 0;
             return self.changelogExpanded ? n + 2 : 1;
         }
-        case RootSectionActions:        return 5;
+        case RootSectionActions:        return 6;
         case RootSectionTweakBundles:   return (NSInteger)self.tweakBundleRows.count;
         case RootSectionInDev:         return (NSInteger)self.inDevBundleRows.count;
         case RootSectionSystemBundles:  return (NSInteger)self.systemBundleRows.count;
@@ -18901,6 +18918,42 @@ void cyanide_present_contact(UIViewController *host)
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.detailTextLabel.text = nil;
+
+        if (indexPath.row == 5) {
+            // mtefix17: read-only live session status row (no action).
+            BOOL duoSupported = TerminusDuoRemoteCallSupported();
+            BOOL active = duoSupported && TerminusDuoGeneralSessionActive() &&
+                          g_springboard_rc_ready;
+            BOOL rebootNeeded = duoSupported && TerminusDuoCleanupRequiresReboot();
+            NSString *detail = nil;
+            UIColor *color = UIColor.tertiaryLabelColor;
+            if (active) {
+                detail = @"Active — Instant Apply ready";
+                color = UIColor.systemGreenColor;
+            } else if (rebootNeeded) {
+                detail = @"Detached — reboot to re-arm";
+                color = UIColor.systemYellowColor;
+            } else if (g_springboard_rc_ready) {
+                detail = @"Active";
+                color = UIColor.systemGreenColor;
+            } else {
+                detail = @"Idle — ready to arm";
+            }
+            cell.textLabel.text = @"Session";
+            cell.textLabel.font = [UIFont systemFontOfSize:17.0];
+            cell.textLabel.textColor = UIColor.labelColor;
+            cell.detailTextLabel.text = detail;
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:13.0];
+            cell.detailTextLabel.textColor = color;
+            cell.imageView.image = [SettingsViewController iconBadgeWithSymbol:@"circle.fill"
+                                                                         color:color
+                                                                          size:29.0];
+            cell.accessoryView = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.userInteractionEnabled = NO;
+            return cell;
+        }
 
         BOOL supported = settings_device_supported();
         BOOL cleanupEnabled = supported && (g_kexploit_done ||

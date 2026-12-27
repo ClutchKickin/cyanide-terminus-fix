@@ -187,6 +187,10 @@ FOUNDATION_EXPORT BOOL krw_duo_general_session_start(
 /// next session; the target thread cannot be safely re-armed in this boot.
 FOUNDATION_EXPORT BOOL TerminusDuoCleanupRequiresReboot(void);
 FOUNDATION_EXPORT void krw_duo_general_session_stop(void);
+/// Stop a kept general session whose target task is gone (SpringBoard
+/// respawned): skips every restore write into the dead task's freed kernel
+/// objects and only tears the session down.
+FOUNDATION_EXPORT void krw_duo_general_session_abandon(void);
 FOUNDATION_EXPORT BOOL krw_duo_general_session_active(void);
 FOUNDATION_EXPORT pid_t krw_duo_general_session_pid(void);
 FOUNDATION_EXPORT uint64_t krw_duo_general_session_generation(void);

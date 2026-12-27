@@ -2322,7 +2322,10 @@ static void settings_handle_springboard_restart(void)
         }
         if (staleDuoSession) {
             log_user("[SESSION] SpringBoard restarted — closing the stale Duo session.\n");
-            TerminusDuoGeneralSessionStop();
+            // The kept session's target task is gone; its kernel thread/task
+            // objects are freed, so abandon the loop instead of running the
+            // restore writes against them.
+            TerminusDuoAbandonStaleSession();
         }
         printf("[SETTINGS] SpringBoard restart observed; dropped RemoteCall state (hadSession=%d)\n",
                (int)hadSession);
@@ -3486,7 +3489,7 @@ static BOOL settings_ensure_springboard_remote_call_locked(void)
                    live, (int)sessionPid, (int)springBoardPid);
             g_springboard_rc_ready = 0;
             g_springboard_sandbox_escaped = 0;
-            if (live) TerminusDuoGeneralSessionStop();
+            if (live) TerminusDuoAbandonStaleSession();
         } else {
             printf("[SETTINGS] reusing SpringBoard RemoteCall session\n");
             return YES;
@@ -7438,12 +7441,11 @@ void settings_application_will_enter_foreground(void)
     // Round 21: own-process exception-port traps are allowed again (pair of
     // the backgrounded gate set in settings_application_did_enter_background).
     excport_gate_set_backgrounded(false);
-    if (TerminusDuoRemoteCallSupported() && g_springboard_rc_ready &&
-        TerminusDuoGeneralSessionActive()) {
-        // Back in the foreground with a kept Duo session: reopen the ANE bulk
-        // read session that backgrounding closed (no-op if still open).
-        (void)TerminusDuoGeneralSessionIdleBulkOpen();
-    }
+    // The Duo ANE bulk read session closed on resign-active stays closed while
+    // the app is foreground-idle: the general-session loop reopens it before
+    // any command that needs it (and the Apply path reopens it before a tweak
+    // batch), so returning to Cyanide does not issue an ANE burst or leave the
+    // kernel-global redirection open without work in flight.
     if (!settings_app_state_is_foreground()) return;
     settings_end_statbar_background_task_async("foreground");
     if (settings_cleanup_in_progress()) return;
@@ -8507,12 +8509,8 @@ void settings_application_did_become_active(void)
     // become-active-without-will-enter-foreground edge (e.g. control-center
     // overlay dismiss after an inactive spell).
     excport_gate_set_backgrounded(false);
-    if (TerminusDuoRemoteCallSupported() && g_springboard_rc_ready &&
-        TerminusDuoGeneralSessionActive()) {
-        // Reopen the Duo ANE bulk read session that resigning active closed
-        // (no-op if still open).
-        (void)TerminusDuoGeneralSessionIdleBulkOpen();
-    }
+    // Foreground-idle keeps the bulk read session closed (see
+    // settings_application_will_enter_foreground); commands reopen on demand.
     if (!settings_app_state_is_foreground()) return;
     if (settings_cleanup_in_progress()) return;
     settings_apply_statbar_once_async("became active");

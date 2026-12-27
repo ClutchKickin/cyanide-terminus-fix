@@ -10534,6 +10534,7 @@ typedef struct {
     BOOL failed;
     BOOL active;
     BOOL stop;
+    BOOL abandonTarget;
     BOOL commandPending;
     BOOL commandDone;
     BOOL commandOK;
@@ -10810,7 +10811,21 @@ static BOOL RCDuoGeneralSessionLoop(
                     workerReadSession = NO;
                     ok = YES;
                     if (gRCDuoWorkerBulkHook) gRCDuoWorkerBulkHook(NO);
-                    RCLog(logger, @"RC DUO GENERAL_READ_SESSION idle_closed=1");
+                    // Drain the ANE unload tickets the bulk-session teardown
+                    // just queued, so no unload is still in flight inside
+                    // AppleH16ANEInterface while the session sits idle (and
+                    // possibly gets jetsammed).
+                    NSError *drainError = nil;
+                    BOOL drained = RCDuoWorkerIOQuiesce(gRCDuoWorkerIO,
+                                                        &drainError);
+                    RCLog(logger,
+                          @"RC DUO GENERAL_READ_SESSION idle_closed=1 unload_drain=%d",
+                          drained ? 1 : 0);
+                    if (!drained) {
+                        RCLog(logger,
+                              @"RC DUO GENERAL_READ_SESSION idle_drain_error=%@",
+                              drainError.localizedDescription ?: @"unknown");
+                    }
                 } else {
                     commandError = closeError;
                 }
@@ -10934,6 +10949,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
     BOOL targetParked = NO;
     BOOL postTargetQuiesced = NO;
     BOOL targetNoPtrauthEnabled = NO;
+    BOOL abandonTarget = NO;
     RCDuoPACSigner pacSigner;
     RCInitializePACSigner(&pacSigner);
     RCDuoExceptionMessage firstException = {0};
@@ -11435,6 +11451,13 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                 &pacSigner, targetThread, targetOriginalOptions, exceptionPort,
                 &returnException, &pendingActive, observedPID, logger,
                 &operationError);
+            // A stale-target abandon (SpringBoard respawned while the session
+            // was kept) must not run the restore writes below: the old target
+            // task/thread objects are freed and those kernel writes would
+            // corrupt whatever reused them.
+            pthread_mutex_lock(&gRCDuoGeneral.mutex);
+            abandonTarget = gRCDuoGeneral.abandonTarget;
+            pthread_mutex_unlock(&gRCDuoGeneral.mutex);
         } else {
             overlayPassed = RCDuoRunMemoryProbe(
                 &pacSigner, targetThread, targetOriginalOptions, exceptionPort,
@@ -11445,6 +11468,21 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
         operationError = RCError(46, [NSString stringWithFormat:
             @"remote getpid preflight returned %d, expected %d",
             observedPID, springBoardPID]);
+    }
+    if (abandonTarget) {
+        // The target task exited (SpringBoard respawn). Skip every write to
+        // target memory (task_exc_guard, thread_options, exception state) and
+        // the failure replies; the cleanup below only tears down helpers and
+        // drains the transport.
+        returnExceptionReceived = NO;
+        returnExceptionReplied = YES;
+        firstExceptionReplied = YES;
+        RCLog(logger,
+              @"RC DUO ABANDON target_dead=1 writes_skipped=1 pending=%d",
+              (int)pendingActive);
+        if (!operationError) operationError = RCError(195,
+            @"Duo target exited before restore; session abandoned without target writes");
+        goto cleanup;
     }
     returnExceptionReplied = !pendingActive;
     if (pendingActive) {
@@ -11581,7 +11619,7 @@ cleanup:
             @"RC DUO CLEANUP target_quarantined=1 reason=not-parked ast_armed=1 reboot_required=1");
     }
 
-    if (!injectionPatched && guardFieldsPatched &&
+    if (!abandonTarget && !injectionPatched && guardFieldsPatched &&
         (targetParked || !actionsMayBeInstalled)) {
         BOOL fieldsRestored =
             RCWrite64(machInfoAddress, originalMachInfo, NULL,
@@ -11590,7 +11628,7 @@ cleanup:
                       @"cleanup mach_exc code");
         if (fieldsRestored) guardFieldsPatched = NO;
     }
-    if (!injectionPatched && guardPatched &&
+    if (!abandonTarget && !injectionPatched && guardPatched &&
         (targetParked || !actionsMayBeInstalled) &&
         !(firstExceptionReceived && !firstExceptionReplied &&
           !returnExceptionReceived)) {
@@ -11649,7 +11687,7 @@ cleanup:
                   replyError.localizedDescription ?: @"unknown");
         }
     }
-    if (!injectionPatched && guardPatched && !targetParked) {
+    if (!abandonTarget && !injectionPatched && guardPatched && !targetParked) {
         if (RCWrite64(guardWordAddress, originalGuardWord, NULL,
                       @"post-reply cleanup task_exc_guard")) {
             guardPatched = NO;
@@ -11659,7 +11697,7 @@ cleanup:
                   @"RC DUO CLEANUP guard_restore_failed=1 reboot_required=1");
         }
     }
-    if (pacSigner.optionsMarked && !targetParked) {
+    if (!abandonTarget && pacSigner.optionsMarked && !targetParked) {
         if (RCWrite64(pacSigner.kernelThread + o->thread_options,
                       pacSigner.originalOptions, NULL,
                       @"cleanup PAC helper options")) {
@@ -11743,6 +11781,7 @@ BOOL krw_duo_general_session_start(krw_log_block_t logger,
     gRCDuoGeneral.failed = NO;
     gRCDuoGeneral.active = NO;
     gRCDuoGeneral.stop = NO;
+    gRCDuoGeneral.abandonTarget = NO;
     gRCDuoGeneral.commandPending = NO;
     gRCDuoGeneral.commandDone = NO;
     gRCDuoGeneral.commandOK = NO;
@@ -11848,6 +11887,41 @@ void krw_duo_general_session_stop(void) {
     gRCDuoGeneral.ready = NO;
     gRCDuoGeneral.commandPending = NO;
     gRCDuoGeneral.commandDone = YES;
+    pthread_cond_broadcast(&gRCDuoGeneral.cond);
+    pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+    gRCDuoGeneralLogger = nil;
+    pthread_mutex_unlock(&gRCDuoGeneral.apiMutex);
+}
+
+// Stop the general session because its target task no longer exists
+// (SpringBoard respawned while the session was kept). The normal stop path
+// makes the loop exit into the restore code, which writes task_exc_guard,
+// thread_options and an exception state reply into the old target's kernel
+// objects — freed memory once the task is gone. Abandon marks the session so
+// that exit path skips every target write and only tears down helpers and the
+// transport.
+void krw_duo_general_session_abandon(void) {
+    pthread_once(&gRCDuoGeneralInitOnce, RCDuoGeneralInitOnce);
+    pthread_mutex_lock(&gRCDuoGeneral.apiMutex);
+    pthread_mutex_lock(&gRCDuoGeneral.mutex);
+    if (!gRCDuoGeneral.threadStarted) {
+        gRCDuoGeneral.abandonTarget = NO;
+        pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+        pthread_mutex_unlock(&gRCDuoGeneral.apiMutex);
+        return;
+    }
+    gRCDuoGeneral.abandonTarget = YES;
+    gRCDuoGeneral.stop = YES;
+    pthread_cond_broadcast(&gRCDuoGeneral.cond);
+    pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+    pthread_join(gRCDuoGeneral.thread, NULL);
+    pthread_mutex_lock(&gRCDuoGeneral.mutex);
+    gRCDuoGeneral.threadStarted = NO;
+    gRCDuoGeneral.active = NO;
+    gRCDuoGeneral.ready = NO;
+    gRCDuoGeneral.commandPending = NO;
+    gRCDuoGeneral.commandDone = YES;
+    gRCDuoGeneral.abandonTarget = NO;
     pthread_cond_broadcast(&gRCDuoGeneral.cond);
     pthread_mutex_unlock(&gRCDuoGeneral.mutex);
     gRCDuoGeneralLogger = nil;

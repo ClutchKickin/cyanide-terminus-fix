@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "tool": "opa334/XPF kernelSymbol.allproc",
+  "note": "The kld symbol sets carry names but no addresses. XPF resolves the allproc LIST_HEAD from the exact kernelcache: `xpf_item_resolve(\"kernelSymbol.allproc\")`. Runtime address = static + Terminus slide.",
+  "anchors": {
+    "iphone12,1-24B156": {
+      "allproc": "0xfffffff00ad58200",
+      "source": "XPF on the exact iPhone12,1 27.2.1 24B156 kernelcache"
+    },
+    "iphone12,3-24B156": {
+      "allproc": "0xfffffff00ad68200",
+      "source": "XPF on the exact iPhone12,3/iPhone12,5 27.2.1 24B156 kernelcache"
+    },
+    "iphone12,8-24B156": {
+      "allproc": "0xfffffff00acc0200",
+      "source": "Upstream Terminus demo rc_compat.m (runtime-resolved on iPhone12,8)"
+    },
+    "iphone18,2-24A446": {
+      "allproc": "0xfffffe000b79c840",
+      "source": "XPF on the exact iPhone18,2 27.0.1 24A446 kernelcache"
+    }
+  }
+}

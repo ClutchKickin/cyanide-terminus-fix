@@ -3703,10 +3703,19 @@ static void settings_safe_detach_duo_session_async(void)
 //    patch_sandbox_ext, which mtefix19 routes to the proven iOS 27 token
 //    method instead of the pre-27 raw struct walk) and never touches
 //    SpringBoard, KRW/Duo state or the tweak-apply pipeline.
+//  - mtefix22: never hijacks launchd (pid=1). No PROCMGR fastkill / launchd
+//    RemoteCall session is warmed here. If an earlier Process Viewer / File
+//    Browser operation left a warm fastkill session (or a warm-up in flight),
+//    it is torn down before and after the plist pass, so leaving Cyanide right
+//    after this action cannot freeze SpringBoard on a hijacked launchd.
 //  - Only /var/mobile/Containers/Data/Application containers whose metadata
 //    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
 //    skipped, as is any container whose metadata or preferences plist cannot
 //    be parsed (another app's plist is never overwritten blindly).
+//    mtefix22: Cyanide's own container is matched case-insensitively and by
+//    the com.zeroxjf.ios-cyanide prefix (stale containers too), and any
+//    leftover AppleUserInterfaceIdiom key is stripped from Cyanide's own
+//    preferences plist and defaults domain so Cyanide keeps its normal layout.
 //  - Atomic binary-plist write; original owner/mode restored, new files get
 //    0600 mobile:mobile.
 //  - cfprefsd is deliberately NOT killed: this repo already retired that
@@ -3932,6 +3941,37 @@ static NSData *settings_app_ui_read_metadata(NSString *path)
     return settings_root_read_file(path, 256 * 1024, NULL, NULL);
 }
 
+static void pm_teardown_fastkill_session_for_terminate(const char *reason);
+static BOOL pm_fastkill_warm_session_exists(void);
+
+// mtefix22: Cyanide's own bundle (current or stale installs) must never get
+// AppleUserInterfaceIdiom=0 — it keeps its normal window layout.
+static BOOL settings_app_ui_is_own_bundle(NSString *bundleID, NSString *ownBundleID)
+{
+    if (![bundleID isKindOfClass:NSString.class] || bundleID.length == 0) return NO;
+    NSString *lower = bundleID.lowercaseString;
+    NSString *own = ownBundleID.lowercaseString;
+    if (own.length > 0 &&
+        ([lower isEqualToString:own] ||
+         [lower hasPrefix:[own stringByAppendingString:@"."]])) {
+        return YES;
+    }
+    return [lower hasPrefix:@"com.zeroxjf.ios-cyanide"];
+}
+
+// mtefix22: this action never arms launchd. Restore any warm fastkill session
+// (or abort an in-flight warm-up) so launchd's thread is not left hijacked
+// when the user swipes home right after patching. Silent no-op when nothing
+// is warm.
+static void settings_app_ui_restore_launchd(const char *when)
+{
+    if (pm_fastkill_warm_session_exists()) {
+        printf("[APPUI] restoring a warm launchd fastkill session (%s) — this action never hijacks launchd\n",
+               when ?: "app UI");
+    }
+    pm_teardown_fastkill_session_for_terminate(when ?: "3rd-party app UI");
+}
+
 static void settings_third_party_app_ui_async(BOOL force)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -3949,6 +3989,11 @@ static void settings_third_party_app_ui_async(BOOL force)
                 log_user("[FAIL] 3rd-Party App UI: /private/var read/write sandbox access is still denied.\n");
                 return;
             }
+            // mtefix22: preferences-plist edits only — launchd (pid=1) is not
+            // hijacked. Make sure no earlier warm launchd session is left
+            // armed while we work (or when the user leaves right after).
+            printf("[APPUI] editing preferences only — launchd (pid=1) is not hijacked\n");
+            settings_app_ui_restore_launchd("3rd-party app UI (start)");
 
             NSString *ownBundleID = [NSBundle mainBundle].bundleIdentifier ?: @"";
             NSString *containersRoot = @"/private/var/mobile/Containers/Data/Application";
@@ -3961,6 +4006,7 @@ static void settings_third_party_app_ui_async(BOOL force)
 
             static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
             NSUInteger patched = 0, already = 0, skipped = 0, failed = 0, backedUp = 0;
+            BOOL cleanedOwn = NO;
 
             for (NSString *uuid in uuids) {
                 NSString *container = [containersRoot stringByAppendingPathComponent:uuid];
@@ -3979,8 +4025,50 @@ static void settings_third_party_app_ui_async(BOOL force)
                     continue;
                 }
                 NSString *bundleID = ident;
+                if (settings_app_ui_is_own_bundle(bundleID, ownBundleID)) {
+                    // mtefix22: never patch Cyanide itself. If a previous run
+                    // left AppleUserInterfaceIdiom in Cyanide's own prefs
+                    // plist, strip it (with a backup of the current bytes).
+                    NSString *ownPrefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
+                    NSString *ownPlistPath = [ownPrefsDir stringByAppendingPathComponent:
+                        [bundleID stringByAppendingString:@".plist"]];
+                    NSData *ownData = [NSData dataWithContentsOfFile:ownPlistPath];
+                    if (ownData.length) {
+                        id ownObj = [NSPropertyListSerialization propertyListWithData:ownData
+                                                                             options:NSPropertyListMutableContainersAndLeaves
+                                                                              format:NULL
+                                                                               error:NULL];
+                        if ([ownObj isKindOfClass:NSMutableDictionary.class] &&
+                            ((NSMutableDictionary *)ownObj)[kIdiomKey]) {
+                            NSMutableDictionary *ownDict = (NSMutableDictionary *)ownObj;
+                            [ownDict removeObjectForKey:kIdiomKey];
+                            settings_backup_data_if_missing(ownData, ownPlistPath, @"AppUI",
+                                                            [bundleID stringByAppendingString:@".plist"]);
+                            NSData *ownOut = [NSPropertyListSerialization dataWithPropertyList:ownDict
+                                                                                        format:NSPropertyListBinaryFormat_v1_0
+                                                                                       options:0
+                                                                                         error:NULL];
+                            struct stat ownBefore = {0};
+                            BOOL ownHadFile = (stat(ownPlistPath.UTF8String, &ownBefore) == 0);
+                            if (ownOut.length &&
+                                [ownOut writeToFile:ownPlistPath options:NSDataWritingAtomic error:NULL]) {
+                                if (ownHadFile) {
+                                    chown(ownPlistPath.UTF8String, ownBefore.st_uid, ownBefore.st_gid);
+                                    chmod(ownPlistPath.UTF8String, ownBefore.st_mode & 07777);
+                                }
+                                printf("[APPUI] removed AppleUserInterfaceIdiom from Cyanide's own preferences plist (%s)\n",
+                                       bundleID.UTF8String);
+                                cleanedOwn = YES;
+                            } else {
+                                printf("[APPUI] could not clean Cyanide's own preferences plist (%s)\n",
+                                       bundleID.UTF8String);
+                            }
+                        }
+                    }
+                    skipped++;
+                    continue;
+                }
                 if ([bundleID hasPrefix:@"com.apple."] ||
-                    [bundleID isEqualToString:ownBundleID] ||
                     [bundleID containsString:@"/"] ||
                     [bundleID containsString:@".."]) {
                     skipped++;
@@ -4079,6 +4167,20 @@ static void settings_third_party_app_ui_async(BOOL force)
                 patched++;
             }
 
+            // mtefix22: clear AppleUserInterfaceIdiom from Cyanide's own
+            // defaults domain too (cfprefsd cache), so a leftover value can
+            // never make Cyanide itself launch in iPhone layout.
+            NSUserDefaults *ownDefaults = [NSUserDefaults standardUserDefaults];
+            if ([ownDefaults objectForKey:kIdiomKey] != nil) {
+                [ownDefaults removeObjectForKey:kIdiomKey];
+                [ownDefaults synchronize];
+                printf("[APPUI] removed AppleUserInterfaceIdiom from Cyanide's own defaults\n");
+                cleanedOwn = YES;
+            }
+            if (cleanedOwn) {
+                log_user("[OK] Removed AppleUserInterfaceIdiom from Cyanide's own preferences (Cyanide stays in its normal layout).\n");
+            }
+
             if (force) {
                 if (patched > 0) {
                     log_user("[OK] Patched %lu 3rd-party apps to iPhone UI (AppleUserInterfaceIdiom=0)\n",
@@ -4103,6 +4205,8 @@ static void settings_third_party_app_ui_async(BOOL force)
                 }
             }
         } @finally {
+            // mtefix22: leave launchd (pid=1) un-hijacked on every exit path.
+            settings_app_ui_restore_launchd("3rd-party app UI (done)");
             settings_release_actions_lock();
         }
     });

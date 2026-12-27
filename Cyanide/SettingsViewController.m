@@ -2303,6 +2303,7 @@ static void settings_handle_springboard_restart(void)
     // BLRAA and PAC-faults us. Drop everything before the next loop tick.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL hadSession = NO;
+        BOOL staleDuoSession = NO;
         @synchronized (settings_rc_lock()) {
             hadSession = (g_springboard_rc_ready != 0);
             // Tell live loops to bail at their next interval check.
@@ -2314,6 +2315,14 @@ static void settings_handle_springboard_restart(void)
             if (hadSession) {
                 abandon_remote_call();
             }
+            // A kept Duo general session parked the OLD SpringBoard task at 0x401;
+            // that task is gone, so close the stale session (outside the lock).
+            staleDuoSession = TerminusDuoRemoteCallSupported() &&
+                TerminusDuoGeneralSessionActive();
+        }
+        if (staleDuoSession) {
+            log_user("[SESSION] SpringBoard restarted — closing the stale Duo session.\n");
+            TerminusDuoGeneralSessionStop();
         }
         printf("[SETTINGS] SpringBoard restart observed; dropped RemoteCall state (hadSession=%d)\n",
                (int)hadSession);
@@ -3393,12 +3402,62 @@ static BOOL settings_ensure_kexploit_recovery_only(void)
     return YES;
 }
 
+// Userspace SpringBoard pid lookup via libproc (no kernel reads / ANE loads).
+// Used to confirm a kept Duo general session still targets the live
+// SpringBoard before the next Apply reuses it.
+static pid_t settings_userspace_pid_named(const char *target)
+{
+    if (!target || !target[0]) return 0;
+    int bytes = proc_listpids(CY_PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytes <= 0) return 0;
+    int capacity = bytes / (int)sizeof(pid_t) + 64;
+    pid_t *pids = calloc((size_t)capacity, sizeof(pid_t));
+    if (!pids) return 0;
+    int used = proc_listpids(CY_PROC_ALL_PIDS, 0, pids, capacity * (int)sizeof(pid_t));
+    pid_t found = 0;
+    int count = used > 0 ? used / (int)sizeof(pid_t) : 0;
+    for (int i = 0; i < count; i++) {
+        if (pids[i] <= 0) continue;
+        char name[64] = {0};
+        if (proc_name(pids[i], name, (uint32_t)sizeof(name)) > 0 &&
+            strcmp(name, target) == 0) {
+            found = pids[i];
+            break;
+        }
+    }
+    free(pids);
+    return found;
+}
+
 static BOOL settings_ensure_springboard_remote_call_locked(void)
 {
     r_settle_set_mode((int)[[NSUserDefaults standardUserDefaults] integerForKey:kSettingsRemoteSettleMode]);
     if (g_springboard_rc_ready) {
-        printf("[SETTINGS] reusing SpringBoard RemoteCall session\n");
-        return YES;
+        if (TerminusDuoRemoteCallSupported()) {
+            // Persistent Duo session: the previous Apply kept it alive (SpringBoard
+            // parked at 0x401, worker read session open). Reuse it directly only
+            // when it is still live and still targets the current SpringBoard;
+            // otherwise drop the stale flag and fall through to the normal start
+            // path (which reports the reboot requirement if the session was lost).
+            BOOL live = TerminusDuoGeneralSessionActive();
+            pid_t sessionPid = live ? (pid_t)remote_call_current_pid() : 0;
+            pid_t springBoardPid = settings_userspace_pid_named("SpringBoard");
+            if (live && sessionPid > 0 &&
+                (springBoardPid <= 0 || springBoardPid == sessionPid)) {
+                printf("[SETTINGS] reusing live Duo SpringBoard session pid=%d\n", (int)sessionPid);
+                log_user("[SESSION] Reusing live Duo SpringBoard session (pid=%d) — no re-arm needed.\n",
+                         (int)sessionPid);
+                return YES;
+            }
+            printf("[SETTINGS] kept Duo session stale (live=%d session_pid=%d sb_pid=%d) — reopening\n",
+                   live, (int)sessionPid, (int)springBoardPid);
+            g_springboard_rc_ready = 0;
+            g_springboard_sandbox_escaped = 0;
+            if (live) TerminusDuoGeneralSessionStop();
+        } else {
+            printf("[SETTINGS] reusing SpringBoard RemoteCall session\n");
+            return YES;
+        }
     }
 
     if (TerminusDuoRemoteCallSupported()) {
@@ -10990,25 +11049,42 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
 
             if (!settings_has_persistent_springboard_remote_call_user()) {
                 BOOL closedNonLiveRemoteCall = NO;
+                BOOL keptDuoSession = NO;
                 settings_stage_open("SpringBoard channel teardown");
                 @synchronized (settings_rc_lock()) {
                     if (!settings_has_persistent_springboard_remote_call_user() &&
                         g_springboard_rc_ready) {
-                        // Closing the synthetic-call channel does not undo
-                        // one-shot SpringBoard patches like SBCustomizer's
-                        // icon-label/layout changes. Keep the applied marker
-                        // so Installer doesn't immediately re-queue a package
-                        // that just finished successfully; SpringBoard restart,
-                        // manual cleanup, and respring cleanup still clear it.
-                        settings_destroy_springboard_remote_call_locked_internal_ex("non-live run complete",
-                                                                                   YES,
-                                                                                   YES);
-                        closedNonLiveRemoteCall = YES;
+                        if (TerminusDuoRemoteCallSupported() &&
+                            TerminusDuoGeneralSessionActive()) {
+                            // Persistent Duo session: keep the general session alive
+                            // across Apply runs while Cyanide stays open. SpringBoard
+                            // stays parked at its 0x401 return sentinel and the worker
+                            // read session (the ANE bulk read session) stays open, so
+                            // the next Apply reuses it directly (no TRO re-arm, no ANE
+                            // handover) instead of tearing it down and needing a reboot.
+                            // Clean Up / Respring / termination still close it through
+                            // settings_destroy_springboard_remote_call_*.
+                            keptDuoSession = YES;
+                        } else {
+                            // Closing the synthetic-call channel does not undo
+                            // one-shot SpringBoard patches like SBCustomizer's
+                            // icon-label/layout changes. Keep the applied marker
+                            // so Installer doesn't immediately re-queue a package
+                            // that just finished successfully; SpringBoard restart,
+                            // manual cleanup, and respring cleanup still clear it.
+                            settings_destroy_springboard_remote_call_locked_internal_ex("non-live run complete",
+                                                                                       YES,
+                                                                                       YES);
+                            closedNonLiveRemoteCall = YES;
+                        }
                     }
                 }
                 if (closedNonLiveRemoteCall) {
                     kadjust32_report("SpringBoard session");
                     log_user("[OK] SpringBoard channel released — no persistent hooks.\n");
+                } else if (keptDuoSession) {
+                    log_user("[OK] Duo SpringBoard session kept alive (pid=%d) — the next Apply reuses it.\n",
+                             remote_call_current_pid());
                 }
             }
 

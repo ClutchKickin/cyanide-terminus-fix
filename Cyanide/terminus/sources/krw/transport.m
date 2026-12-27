@@ -450,6 +450,12 @@ static BOOL KRWDirectLoadClonedModel(
     // Serializes the actual ANE client calls (load and unload) and holds the
     // post-call settle gap. Never held across a drain wait or a retry sleep.
     NSLock *_aneOpLock;
+    // Guards _heldObjects only. Deliberately separate from @synchronized(self):
+    // the serial cleanup queue must be able to retire a finished unload even
+    // while a load thread holds @synchronized(self) and waits for pending
+    // unloads to drain. Taking @synchronized(self) here blocked every queued
+    // unload behind the first one and stalled the drain for its full timeout.
+    NSLock *_heldLock;
     NSCondition *_unloadCondition;
     NSUInteger _pendingUnloads;
     NSUInteger _unloadFailureCount;
@@ -610,6 +616,8 @@ static BOOL KRWDirectLoadClonedModel(
         }
         _heldObjects = [NSMutableArray array];
         [_heldObjects addObject:_client];
+        _heldLock = [NSLock new];
+        _heldLock.name = @"com.0xjohnny.krw.held-objects";
         _cleanupQueue = dispatch_queue_create(
             "com.0xjohnny.krw.ane-cleanup", DISPATCH_QUEUE_SERIAL);
         _loadAdmissionLock = [NSLock new];
@@ -690,14 +698,14 @@ static BOOL KRWDirectLoadClonedModel(
         [condition unlock];
         if (journalLine) KRWAppendLoadJournal(journalLine);
         if (handleAfter == 0) {
-            @synchronized (self) {
-                KRWRemoveHeldObject(_heldObjects, ticket.url);
-                KRWRemoveHeldObject(_heldObjects, ticket.model);
-                KRWRemoveHeldObject(_heldObjects, ticket.options);
-                KRWRemoveHeldObject(_heldObjects, ticket.data);
-                [[NSFileManager defaultManager] removeItemAtURL:ticket.url
-                                                          error:nil];
-            }
+            [_heldLock lock];
+            KRWRemoveHeldObject(_heldObjects, ticket.url);
+            KRWRemoveHeldObject(_heldObjects, ticket.model);
+            KRWRemoveHeldObject(_heldObjects, ticket.options);
+            KRWRemoveHeldObject(_heldObjects, ticket.data);
+            [_heldLock unlock];
+            [[NSFileManager defaultManager] removeItemAtURL:ticket.url
+                                                      error:nil];
         }
     }
 }
@@ -1027,7 +1035,9 @@ static BOOL KRWDirectLoadClonedModel(
         return nil;
     }
 
+    [_heldLock lock];
     [_heldObjects addObjectsFromArray:@[packageURL, model, options, data]];
+    [_heldLock unlock];
     KRWAppendLoadJournal([NSString stringWithFormat:
         @"CLONE_BEGIN seq=%lu tag=%@ file=%@ clone=%@",
         (unsigned long)sequence, tag, packageName, clonedCarrierPath]);
@@ -1094,7 +1104,9 @@ static BOOL KRWDirectLoadClonedModel(
             tag:tag];
     } else {
         for (id object in loadObjects) {
+            [_heldLock lock];
             KRWRemoveHeldObject(_heldObjects, object);
+            [_heldLock unlock];
         }
         [fileManager removeItemAtURL:packageURL error:nil];
     }
@@ -1186,7 +1198,9 @@ static BOOL KRWDirectLoadClonedModel(
             // unload. A completed malformed model is unloaded only after its
             // mapped-store visibility window; rejected models are released
             // immediately below.
+            [_heldLock lock];
             [_heldObjects addObjectsFromArray:@[url, model, options, data]];
+            [_heldLock unlock];
 
             NSError *loadError = nil;
             BOOL loaded = NO;
@@ -1315,7 +1329,9 @@ static BOOL KRWDirectLoadClonedModel(
                     tag:tag];
             } else {
                 for (id object in loadObjects) {
+                    [_heldLock lock];
                     KRWRemoveHeldObject(_heldObjects, object);
+                    [_heldLock unlock];
                 }
                 [[NSFileManager defaultManager] removeItemAtURL:url
                                                            error:nil];

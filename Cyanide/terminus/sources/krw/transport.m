@@ -644,6 +644,9 @@ static BOOL KRWDirectLoadClonedModel(
         uint64_t handleAfter = UINT64_MAX;
         NSString *failure = nil;
         NSString *journalLine = nil;
+        KRWAppendLoadJournal([NSString stringWithFormat:
+            @"UNLOAD_CALL seq=%lu tag=%@ reason=%@",
+            (unsigned long)ticket.sequence, ticket.tag, reason]);
         @try {
             [_aneOpLock lock];
             @try {
@@ -778,6 +781,10 @@ static BOOL KRWDirectLoadClonedModel(
     [condition lock];
     NSUInteger initialPending = _pendingUnloads;
     NSUInteger initialFailures = _unloadFailureCount;
+    KRWAppendLoadJournal([NSString stringWithFormat:
+        @"DRAIN_BEGIN pending=%lu failures=%lu timeout_ms=%llu",
+        (unsigned long)initialPending, (unsigned long)initialFailures,
+        (unsigned long long)(timeout * 1000.0)]);
     fprintf(stderr,
         "KRW TRANSPORT QUIESCE state=begin pending=%lu failures=%lu timeout_ms=%llu\n",
         (unsigned long)initialPending, (unsigned long)initialFailures,
@@ -787,6 +794,9 @@ static BOOL KRWDirectLoadClonedModel(
             NSUInteger pending = _pendingUnloads;
             NSUInteger failures = _unloadFailureCount;
             [condition unlock];
+            KRWAppendLoadJournal([NSString stringWithFormat:
+                @"DRAIN_TIMEOUT pending=%lu failures=%lu",
+                (unsigned long)pending, (unsigned long)failures]);
             NSString *message = [NSString stringWithFormat:
                 @"ANE unload drain timed out with %lu pending and %lu failures",
                 (unsigned long)pending, (unsigned long)failures];
@@ -800,6 +810,9 @@ static BOOL KRWDirectLoadClonedModel(
     NSUInteger failures = _unloadFailureCount;
     NSString *lastFailure = [_lastUnloadFailure copy];
     [condition unlock];
+    KRWAppendLoadJournal([NSString stringWithFormat:
+        @"DRAIN_DONE drained=%lu failures=%lu",
+        (unsigned long)initialPending, (unsigned long)failures]);
 
     if (failures != 0) {
         NSString *message = [NSString stringWithFormat:
@@ -1189,6 +1202,9 @@ static BOOL KRWDirectLoadClonedModel(
                     @"BEGIN seq=%lu attempt=%lu/%lu tag=%@ file=%@",
                     (unsigned long)_sequence, (unsigned long)attempt,
                     (unsigned long)KRWLoadRetryLimit, tag, filename]);
+                KRWAppendLoadJournal([NSString stringWithFormat:
+                    @"LOAD_CALL seq=%lu attempt=%lu tag=%@",
+                    (unsigned long)_sequence, (unsigned long)attempt, tag]);
                 @try {
                     [_aneOpLock lock];
                     @try {
@@ -1200,6 +1216,10 @@ static BOOL KRWDirectLoadClonedModel(
                     } @finally {
                         [_aneOpLock unlock];
                     }
+                    KRWAppendLoadJournal([NSString stringWithFormat:
+                        @"LOAD_CALL_DONE seq=%lu attempt=%lu tag=%@ loaded=%d",
+                        (unsigned long)_sequence, (unsigned long)attempt, tag,
+                        loaded]);
                 } @catch (NSException *exception) {
                     caught = exception;
                 }

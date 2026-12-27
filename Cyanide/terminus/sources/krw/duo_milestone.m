@@ -11511,14 +11511,48 @@ BOOL krw_duo_general_session_start(krw_log_block_t logger,
             @"could not create the Duo general session thread");
         return NO;
     }
+    // Bounded wait: a worker that stalls before publishing ready/failed used
+    // to hang the caller (and the Settings actions thread) forever with no
+    // log output. Report a timeout instead so the failure is visible and the
+    // run can unwind. The worker thread is deliberately not joined here: if
+    // it is still alive it may be blocked inside a kernel/ANE call, and a
+    // join would hang again.
+    struct timespec readyDeadline = {0};
+    clock_gettime(CLOCK_REALTIME, &readyDeadline);
+    readyDeadline.tv_sec += 90;
+    BOOL readyTimedOut = NO;
     while (!gRCDuoGeneral.ready && !gRCDuoGeneral.failed) {
-        pthread_cond_wait(&gRCDuoGeneral.cond, &gRCDuoGeneral.mutex);
+        int waitResult = pthread_cond_timedwait(&gRCDuoGeneral.cond,
+                                                &gRCDuoGeneral.mutex,
+                                                &readyDeadline);
+        if (waitResult == ETIMEDOUT &&
+            !gRCDuoGeneral.ready && !gRCDuoGeneral.failed) {
+            readyTimedOut = YES;
+            break;
+        }
     }
     BOOL success = gRCDuoGeneral.ready && !gRCDuoGeneral.failed;
     if (success) {
         pthread_mutex_unlock(&gRCDuoGeneral.mutex);
         pthread_mutex_unlock(&gRCDuoGeneral.apiMutex);
         return YES;
+    }
+    if (readyTimedOut) {
+        gRCDuoGeneral.failed = YES;
+        RCDuoGeneralStoreErrorLocked(194, RCError(194,
+            @"Duo general session did not become ready within 90s "
+             "(worker stalled; not joined)"));
+        int timeoutCode = gRCDuoGeneral.errorCode ?: 194;
+        char timeoutMessage[512];
+        memcpy(timeoutMessage, gRCDuoGeneral.errorMessage,
+               sizeof(timeoutMessage));
+        pthread_mutex_unlock(&gRCDuoGeneral.mutex);
+        pthread_mutex_unlock(&gRCDuoGeneral.apiMutex);
+        gRCDuoGeneralLogger = nil;
+        if (error) *error = RCError(timeoutCode,
+            [NSString stringWithUTF8String:timeoutMessage] ?:
+                @"Duo general session timed out");
+        return NO;
     }
     int failureCode = gRCDuoGeneral.errorCode ?: 193;
     char failureMessage[512];

@@ -1236,6 +1236,11 @@ static const double kQuietMinPhase = 0.35;   // a phase stays readable at least 
     // willEnterForeground, so transient interruptions (control center, call
     // banner) only cost a few refused ops.
     excport_gate_set_backgrounded(true);
+    // A kept Duo session's ANE bulk read session is closed here (when idle) so
+    // an app-switcher swipe-close that SIGKILLs Cyanide before
+    // sceneDidEnterBackground still leaves the kernel state clean for the next
+    // exploit run without a reboot.
+    settings_application_will_resign_active();
 }
 
 

@@ -200,5 +200,15 @@ FOUNDATION_EXPORT BOOL krw_duo_general_read(
     uint64_t address, void *buffer, size_t size, NSError **error);
 FOUNDATION_EXPORT BOOL krw_duo_general_write(
     uint64_t address, const void *buffer, size_t size, NSError **error);
+/// Worker ANE bulk read session control for the persistent general session.
+/// Closing it while idle restores the kernel-global host_statistics64 state so
+/// an abrupt app death does not require a reboot; commands reopen it on
+/// demand. Both calls are serialized on the general-session thread.
+FOUNDATION_EXPORT BOOL krw_duo_general_worker_bulk_close(NSError **error);
+FOUNDATION_EXPORT BOOL krw_duo_general_worker_bulk_open(NSError **error);
+/// Optional host hook invoked on the general-session thread whenever the
+/// worker bulk read session opens (YES) or closes (NO).
+FOUNDATION_EXPORT void krw_duo_set_worker_bulk_hook(
+    void (^ _Nullable hook)(BOOL open));
 
 NS_ASSUME_NONNULL_END

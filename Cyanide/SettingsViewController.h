@@ -288,6 +288,7 @@ void settings_destroy_springboard_remote_call(void);
 void settings_destroy_springboard_remote_call_sync(void);
 void settings_best_effort_termination_cleanup(const char *reason);
 void settings_application_did_enter_background(void);
+void settings_application_will_resign_active(void);
 void settings_application_will_enter_foreground(void);
 void settings_application_did_become_active(void);
 // File Browser: whether this process can read outside its sandbox, and lifting

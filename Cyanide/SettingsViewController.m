@@ -3477,6 +3477,9 @@ static BOOL settings_ensure_springboard_remote_call_locked(void)
                 log_user("[SESSION] Reusing live Duo SpringBoard session (pid=%d) — no re-arm needed.\n",
                          (int)sessionPid);
                 settings_arm_keepalive_for_duo_session("reused session");
+                // The session may have been idle-closed while backgrounded;
+                // reopen its ANE bulk read session before the tweak batch runs.
+                TerminusDuoGeneralSessionIdleBulkOpen();
                 return YES;
             }
             printf("[SETTINGS] kept Duo session stale (live=%d session_pid=%d sb_pid=%d) — reopening\n",
@@ -7260,6 +7263,27 @@ void settings_background_live_arm(const char *why)
     });
 }
 
+// Called from sceneWillResignActive (app-switcher swipe-up, home swipe, lock,
+// control center). With a kept Duo session and nothing running, put the ANE
+// bulk read session back to its restored kernel state NOW: swiping Cyanide's
+// card away from the app switcher can SIGKILL it without
+// sceneDidEnterBackground ever firing, and an open bulk session at that moment
+// would leave the kernel-global host_statistics64 cache redirected and force a
+// reboot before the next launch could run the exploit again. Reopened by
+// didBecomeActive / willEnterForeground / before the next command.
+void settings_application_will_resign_active(void)
+{
+    if (!TerminusDuoRemoteCallSupported() || !g_springboard_rc_ready ||
+        !TerminusDuoGeneralSessionActive()) {
+        return;
+    }
+    if (g_settings_actions_running != kSettingsLockFree) return;  // mid-run/action
+    if (settings_cleanup_in_progress()) return;
+    BOOL closed = TerminusDuoGeneralSessionIdleBulkClose();
+    printf("[SETTINGS] will-resign-active: Duo bulk read session %s\n",
+           closed ? "closed" : "left open");
+}
+
 void settings_application_did_enter_background(void)
 {
     // Round 21: refuse NEW own-process exception-port traps from this moment
@@ -7352,6 +7376,23 @@ void settings_application_did_enter_background(void)
         }
         if (anyLiveLoopNeeded) settings_begin_statbar_background_task_async("entered background");
     }
+    if (duoSessionHeld) {
+        // Restore the kernel-global ANE bulk read state before Cyanide can be
+        // killed in the background: with the worker bulk session closed and
+        // the bulk-session marker cleared, a SIGKILL / swipe-close / jetsam
+        // death no longer forces a reboot before the next launch can run the
+        // exploit again. Commands (and foreground return) reopen it on demand.
+        // A run in progress owns the bulk session; leave it alone mid-batch.
+        if (g_settings_actions_running != kSettingsLockFree) {
+            log_user("[APP] Leaving app mid-run — Duo bulk read session left open until the run finishes.\n");
+        } else {
+            BOOL bulkClosed = TerminusDuoGeneralSessionIdleBulkClose();
+            log_user("[APP] Duo bulk read session %s for background — %s.\n",
+                     bulkClosed ? "closed" : "left open",
+                     bulkClosed ? "kernel state clean if Cyanide is killed"
+                                : "a hard kill would still need a reboot");
+        }
+    }
 
     if ([d boolForKey:kSettingsAxonLiteEnabled] && g_springboard_rc_ready) {
         settings_apply_axonlite_once_async("entered background");
@@ -7397,6 +7438,12 @@ void settings_application_will_enter_foreground(void)
     // Round 21: own-process exception-port traps are allowed again (pair of
     // the backgrounded gate set in settings_application_did_enter_background).
     excport_gate_set_backgrounded(false);
+    if (TerminusDuoRemoteCallSupported() && g_springboard_rc_ready &&
+        TerminusDuoGeneralSessionActive()) {
+        // Back in the foreground with a kept Duo session: reopen the ANE bulk
+        // read session that backgrounding closed (no-op if still open).
+        (void)TerminusDuoGeneralSessionIdleBulkOpen();
+    }
     if (!settings_app_state_is_foreground()) return;
     settings_end_statbar_background_task_async("foreground");
     if (settings_cleanup_in_progress()) return;
@@ -8460,6 +8507,12 @@ void settings_application_did_become_active(void)
     // become-active-without-will-enter-foreground edge (e.g. control-center
     // overlay dismiss after an inactive spell).
     excport_gate_set_backgrounded(false);
+    if (TerminusDuoRemoteCallSupported() && g_springboard_rc_ready &&
+        TerminusDuoGeneralSessionActive()) {
+        // Reopen the Duo ANE bulk read session that resigning active closed
+        // (no-op if still open).
+        (void)TerminusDuoGeneralSessionIdleBulkOpen();
+    }
     if (!settings_app_state_is_foreground()) return;
     if (settings_cleanup_in_progress()) return;
     settings_apply_statbar_once_async("became active");

@@ -4284,10 +4284,32 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         issued = [self write64AtAddress:_bulkReadControl + 0x18
                                   value:value error:error];
     }
-    if (!issued) return NO;
+    if (!issued) {
+        // Do not leave a partially loaded carrier parked on the visibility
+        // timeout: a failed retarget is followed immediately by another
+        // attempt, and those deferred handles compete with it for ANE
+        // program slots.
+        [self releaseObservedLoadResult:zeroResult
+                                  phase:[NSString stringWithFormat:
+                                      @"pointer-%@-zero-failed",
+                                      phase ?: @"retarget"]];
+        [self releaseObservedLoadResult:maxResult
+                                  phase:[NSString stringWithFormat:
+                                      @"pointer-%@-max-failed",
+                                      phase ?: @"retarget"]];
+        return NO;
+    }
 
     uint64_t waitStart = mach_absolute_time();
     if (![self waitForBulkReadDataPointer:value phase:phase error:error]) {
+        [self releaseObservedLoadResult:zeroResult
+                                  phase:[NSString stringWithFormat:
+                                      @"pointer-%@-zero-unacked",
+                                      phase ?: @"retarget"]];
+        [self releaseObservedLoadResult:maxResult
+                                  phase:[NSString stringWithFormat:
+                                      @"pointer-%@-max-unacked",
+                                      phase ?: @"retarget"]];
         return NO;
     }
     uint64_t settleMs = ElapsedMilliseconds(waitStart);

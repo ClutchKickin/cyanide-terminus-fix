@@ -893,13 +893,16 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
     uint64_t rawLink = 0;
     if (!RCRead64(bucketAddr, &rawLink, error,
                   @"PID hash bucket")) return NO;
+    uint64_t previousLink = 0;
     for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
         uint64_t link = RCPointerForAccess(rawLink);
         RCLog(gRCProcFindLogger,
               @"RC DUO PROC-FIND pid_hash_chain wanted=%d chain=%u raw=0x%016llx link=0x%016llx",
               wanted, chain, (unsigned long long)rawLink,
               (unsigned long long)link);
-        if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link) break;
+        if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link ||
+            link == previousLink) break;
+        previousLink = link;
         uint64_t proc = link - o->proc_pid_hash_link;
         uint32_t pid = UINT32_MAX;
         if (!RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
@@ -916,7 +919,19 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
         }
         if (!RCRead64(link, &rawLink, error, @"PID hash next")) return NO;
     }
-    /* The runtime-verified allproc walk. */
+    /* Match the reference implementation: a PID-hash miss is reported
+     * immediately.  Falling through to the allproc walk here cost ~1,400
+     * ANE loads per lookup (2 windows per proc) and, with two lookups, the
+     * ~3,000-load burst that preceded the device freeze.  The allproc block
+     * below stays only for legacy targets that have no pid_hash_descriptor. */
+    RCLog(gRCProcFindLogger,
+          @"RC DUO PROC-FIND pid_hash_miss wanted=%d bucket=0x%016llx raw=0x%016llx",
+          wanted, (unsigned long long)bucketAddr,
+          (unsigned long long)rawLink);
+    if (error) *error = RCError(24, [NSString stringWithFormat:
+        @"PID %d was absent from its kernel hash bucket", wanted]);
+    return NO;
+    /* The runtime-verified allproc walk (legacy builds without a descriptor). */
 allproc:
     {
         NSError *fallbackError = nil;
@@ -989,16 +1004,25 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
         !RCRead64(o->allproc + slide, &raw, error,
                   @"allproc.lh_first")) return NO;
     uint64_t proc = RCPointerForAccess(raw);
+    uint64_t previousProc = 0;
     for (unsigned index = 0; index < 4096 && RCIsKernelPointer(proc);
          ++index) {
         char name[17] = {0};
         uint32_t pid = 0;
+        if ((index != 0) && ((index % 64) == 0)) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_walk index=%u proc=0x%016llx",
+                  index, (unsigned long long)proc);
+        }
         if (!RCRead(proc + o->proc_name, name, sizeof(name) - 1, error,
                     @"proc.p_comm") ||
             !RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
             return NO;
         }
         if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_hit name=%s pid=%u proc=0x%016llx index=%u",
+                  wanted, pid, (unsigned long long)proc, index);
             *procOut = proc;
             if (pidOut) *pidOut = (pid_t)pid;
             return YES;
@@ -1007,7 +1031,8 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
                       @"proc.p_list.le_next")) return NO;
         if (!raw) break;
         uint64_t next = RCPointerForAccess(raw);
-        if (next == proc) break;
+        if (next == proc || next == previousProc) break;
+        previousProc = proc;
         proc = next;
     }
     if (error) *error = RCError(24, [NSString stringWithFormat:
@@ -1028,33 +1053,71 @@ static pid_t RCTargetPIDFromArguments(void) {
  * in userspace is declared here. */
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer,
                          uint32_t buffersize);
+extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, char *buffer, uint32_t buffersize);
 
+static BOOL RCDuoPIDMatchesName(pid_t pid, const char *name) {
+    char pname[64] = {0};
+    if (proc_name(pid, pname, (uint32_t)sizeof(pname)) > 0 &&
+        strcmp(pname, name) == 0) {
+        return YES;
+    }
+    RCDuoProcBSDInfo info = {0};
+    if (proc_pidinfo(pid, RCProcPIDTBSDInfo, 0, &info, (int)sizeof(info)) ==
+        (int)sizeof(info)) {
+        char bname[sizeof(info.name) + 1] = {0};
+        memcpy(bname, info.name, sizeof(info.name));
+        if (!bname[0]) memcpy(bname, info.command, sizeof(info.command));
+        if (bname[0] && strcmp(bname, name) == 0) return YES;
+    }
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t kpLength = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &kpLength, NULL, 0) == 0 &&
+        kpLength >= sizeof(kp) && kp.kp_proc.p_comm[0] &&
+        strncmp(kp.kp_proc.p_comm, name, sizeof(kp.kp_proc.p_comm)) == 0) {
+        return YES;
+    }
+    return NO;
+}
+
 /*
- * Resolve a process pid without touching kernel memory: libproc pid list +
- * proc_name first, then sysctl(KERN_PROC_ALL) kp_proc.p_comm.  The kernel
- * name path (RCResolveProcByName) walks the whole allproc list, which is
- * newest-first so a boot-time process such as SpringBoard sits at the tail.
- * Under the bulk read session every 16-byte window retarget is one ANE model
- * load, so that walk issued ~1,500 loads and pushed the Duo general-session
- * bring-up past its ready deadline.  With a pid, RCResolveProcByPID uses the
- * kernel PID hash and needs only a handful of windows.
+ * Resolve a process pid without touching kernel memory: libproc pid list
+ * (proc_listpids, then proc_listallpids) matched with proc_name, proc_pidinfo
+ * and a per-pid KERN_PROC_PID sysctl; then a full KERN_PROC_ALL sysctl.
+ * The kernel name path (RCResolveProcByName) walks the whole allproc list,
+ * which is newest-first so a boot-time process such as SpringBoard sits at
+ * the tail.  Under the bulk read session every 16-byte window retarget is
+ * one ANE model load, so that walk issued ~3,000 loads (4 windows per proc)
+ * and froze the device before the ready deadline.  With a pid,
+ * RCResolveProcByPID uses the kernel PID hash and needs only a handful of
+ * windows.
  */
 static pid_t RCDuoUserspacePIDByName(const char *name) {
     if (!name || !name[0]) return 0;
     const int capacity = 8192;
     pid_t *pids = malloc(sizeof(pid_t) * (size_t)capacity);
+    int listBytes = -1;
+    int count = 0;
     if (pids) {
-        int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, pids,
+        listBytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, pids,
                                   capacity * (int)sizeof(pid_t));
-        int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
+        if (listBytes > 0) {
+            count = listBytes / (int)sizeof(pid_t);
+        } else {
+            int allCount = proc_listallpids(pids,
+                                            capacity * (int)sizeof(pid_t));
+            if (allCount > 0) count = allCount;
+        }
         if (count > capacity) count = capacity;
         for (int i = 0; i < count; ++i) {
             pid_t pid = pids[i];
             if (pid <= 0) continue;
-            char pname[64] = {0};
-            if (proc_name(pid, pname, (uint32_t)sizeof(pname)) > 0 &&
-                strcmp(pname, name) == 0) {
+            if (RCDuoPIDMatchesName(pid, name)) {
+                RCLog(gRCProcFindLogger,
+                      @"RC DUO PIDLOOKUP source=libproc list_bytes=%d count=%d pid=%d name=%s",
+                      listBytes, count, (int)pid, name);
                 free(pids);
                 return pid;
             }
@@ -1063,17 +1126,26 @@ static pid_t RCDuoUserspacePIDByName(const char *name) {
     }
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
     size_t length = 0;
-    if (sysctl(mib, 4, NULL, &length, NULL, 0) != 0 || length == 0) return 0;
+    int sizeErrno = 0;
+    if (sysctl(mib, 4, NULL, &length, NULL, 0) != 0 || length == 0) {
+        sizeErrno = errno;
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PIDLOOKUP source=none list_bytes=%d count=%d size_errno=%d name=%s",
+              listBytes, count, sizeErrno, name);
+        return 0;
+    }
     size_t bufferSize = length + 32 * sizeof(struct kinfo_proc);
     void *buffer = malloc(bufferSize);
     if (!buffer) return 0;
     size_t got = bufferSize;
     pid_t found = 0;
+    int readErrno = 0;
+    size_t procCount = 0;
     if (sysctl(mib, 4, buffer, &got, NULL, 0) == 0 &&
         got >= sizeof(struct kinfo_proc)) {
-        size_t count = got / sizeof(struct kinfo_proc);
+        procCount = got / sizeof(struct kinfo_proc);
         const struct kinfo_proc *procs = (const struct kinfo_proc *)buffer;
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = 0; i < procCount; ++i) {
             const char *comm = procs[i].kp_proc.p_comm;
             if (comm[0] &&
                 strncmp(comm, name, sizeof(procs[i].kp_proc.p_comm)) == 0) {
@@ -1081,8 +1153,19 @@ static pid_t RCDuoUserspacePIDByName(const char *name) {
                 if (found > 0) break;
             }
         }
+    } else {
+        readErrno = errno;
     }
     free(buffer);
+    if (found > 0) {
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PIDLOOKUP source=sysctl count=%zu pid=%d name=%s",
+              procCount, (int)found, name);
+    } else {
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PIDLOOKUP source=none list_bytes=%d count=%d sysctl_count=%zu read_errno=%d name=%s",
+              listBytes, count, procCount, readErrno, name);
+    }
     return found;
 }
 
@@ -10772,9 +10855,16 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
         /* Resolve SpringBoard's pid in userspace so the kernel lookup uses the
          * PID hash.  The name-based fallback below walks the entire allproc
          * list, which on this newest-first list put SpringBoard at the tail
-         * and cost ~1,500 ANE model loads (one per 16-byte bulk window). */
+         * and cost ~3,000 ANE model loads (4 windows per proc) in one burst. */
         springBoardPID = RCDuoUserspacePIDByName("SpringBoard");
         RCLog(logger, @"RC DUO TARGET_PID source=userspace pid=%d",
+              (int)springBoardPID);
+        if (springBoardPID <= 1) {
+            RCLog(logger,
+                  @"RC DUO TARGET_PID source=none fallback=kernel-name-walk");
+        }
+    } else {
+        RCLog(logger, @"RC DUO TARGET_PID source=arguments pid=%d",
               (int)springBoardPID);
     }
     if (!RCReadSessionBegin(&operationError,

@@ -10130,7 +10130,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                             break;
                         }
                         uint64_t prev = kread_ptr(tail + off_proc_p_list_le_prev);
-                        if (prev < 0xfffffe0000000000ULL || prev == tail) break;
+                        if ((prev | 0x0f00000000000000ULL) < 0xfffffe0000000000ULL || prev == tail) break;
                         tail = prev;
                     }
                     log_user("[TERMINUS] LOOKUP pidhash=%#llx tail=%#llx match=%d\n",
@@ -10151,13 +10151,19 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                     for (int m = 0; m < 2; m++) {
                         uint64_t proc = maps[m].proc;
                         uint64_t task = proc ? proc_task(proc) : 0;
-                        uint64_t raw = (task && (task >> 40) == 0xffffffULL) ?
-                            kread64(task + off_task_map) : 0;
-                        uint64_t map = (task && (task >> 40) == 0xffffffULL) ?
-                            kutils_decode_kernel_ptr(raw) : 0;
+                        // Fold the MIE MTE tag nibble (bits 59:56) and accept
+                        // both the 39-bit (0xffffff..) and 42-bit MIE
+                        // (0xfffffe..) kernel windows.
+                        uint64_t taskNorm = task | 0x0f00000000000000ULL;
+                        BOOL taskInKernel = task && ((taskNorm >> 40) == 0xfffffeULL ||
+                                                     (taskNorm >> 40) == 0xffffffULL);
+                        uint64_t raw = taskInKernel ? kread64(task + off_task_map) : 0;
+                        uint64_t map = taskInKernel ? kutils_decode_kernel_ptr(raw) : 0;
+                        uint64_t mapNorm = map | 0x0f00000000000000ULL;
                         log_user("[TERMINUS] VMDump %s proc=%#llx task=%#llx rawTaskMap=%#llx decoded=%#llx\n",
                                  maps[m].label, proc, task, raw, map);
-                        if (!map || (map >> 40) != 0xffffffULL) continue;
+                        if (!map || ((mapNorm >> 40) != 0xffffffULL &&
+                                     (mapNorm >> 40) != 0xfffffeULL)) continue;
                         for (int i = 0; i < 0x80; i += 8) {
                             uint64_t v = kread64(map + (uint64_t)i);
                             log_user("[TERMINUS] VMDump %s+%#03x = %#018llx\n",

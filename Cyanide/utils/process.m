@@ -2112,7 +2112,12 @@ static bool pm_calibrate_task_totals(uint64_t task) {
 // actual mapping guarantee and gates every dereference.
 static bool pm_same_band(uint64_t p, uint64_t anchor) {
     if (!is_kaddr_valid(p)) return false;
-    return (p & 0xfffffff000000000ULL) == (anchor & 0xfffffff000000000ULL);
+    // MIE heap pointers carry an MTE logical tag in bits 59:56; two pointers
+    // in the same heap band can carry different tags, so fold the tag nibble
+    // to 0xf before comparing bands.
+    uint64_t pn = p | 0x0f00000000000000ULL;
+    uint64_t an = anchor | 0x0f00000000000000ULL;
+    return (pn & 0xfffffff000000000ULL) == (an & 0xfffffff000000000ULL);
 }
 
 // Grow-and-touch helper for the footprint perturbation below. A fresh VM

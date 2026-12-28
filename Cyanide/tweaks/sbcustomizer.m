@@ -556,7 +556,7 @@ static int hide_home_icon_labels(uint64_t iconCtrl)
 int sbcustomizer_hide_home_labels_in_session(void)
 {
     uint64_t cls = r_class("SBIconController");
-    uint64_t iconCtrl = cls ? r_msg2(cls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t iconCtrl = r_shared_instance_class(cls);
     if (!r_is_objc_ptr(iconCtrl)) { printf("[SBC] labels: no SBIconController\n"); return 0; }
     return hide_home_icon_labels(iconCtrl);
 }
@@ -757,7 +757,7 @@ int sbcustomizer_restore_home_labels(void)
 uint64_t sbcustomizer_current_page_token(void)
 {
     uint64_t cls = r_class("SBIconController");
-    uint64_t iconCtrl = cls ? r_msg2(cls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t iconCtrl = r_shared_instance_class(cls);
     if (!r_is_objc_ptr(iconCtrl)) return 0;
     uint64_t mgr = try_msg0(iconCtrl, "iconManager");
     uint64_t rootFolder = try_msg0(mgr, "rootFolderController");
@@ -928,7 +928,7 @@ static int set_dock_icon_labels(uint64_t iconCtrl, bool show, bool mayForceShowL
 int sbcustomizer_set_dock_labels_in_session(bool show, bool mayForceShowLabels)
 {
     uint64_t cls = r_class("SBIconController");
-    uint64_t iconCtrl = cls ? r_msg2(cls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t iconCtrl = r_shared_instance_class(cls);
     if (!r_is_objc_ptr(iconCtrl)) { printf("[SBC] dock labels: no SBIconController\n"); return 0; }
     return set_dock_icon_labels(iconCtrl, show, mayForceShowLabels);
 }
@@ -2156,7 +2156,7 @@ bool sbcustomizer_apply_in_session(int dockIcons, int hsCols, int hsRows, bool h
         uint64_t cls = r_class("SBIconController");
         if (!cls) { printf("[SBC] SBIconController missing\n"); break; }
 
-        uint64_t iconCtrl = r_msg2(cls, "sharedInstance", 0, 0, 0, 0);
+        uint64_t iconCtrl = r_shared_instance_class(cls);
         if (!iconCtrl) { printf("[SBC] +sharedInstance nil\n"); break; }
         printf("[SBC] iconCtrl=0x%llx\n", iconCtrl);
 

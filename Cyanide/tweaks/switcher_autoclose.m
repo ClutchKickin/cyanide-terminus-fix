@@ -103,7 +103,7 @@ static uint64_t ac_center(void)
 
 static uint64_t ac_application(const char *bundleID)
 {
-    uint64_t ctrl = r_msg2(r_class("SBApplicationController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t ctrl = r_shared_instance("SBApplicationController");
     if (!r_is_objc_ptr(ctrl) || !r_responds(ctrl, "applicationWithBundleIdentifier:")) return 0;
     uint64_t bid = r_nsstr_retained(bundleID);
     if (!r_is_objc_ptr(bid)) return 0;

@@ -56,7 +56,7 @@ static uint64_t gl_icon_controller(void)
 {
     uint64_t cls = r_class("SBIconController");
     if (!r_is_objc_ptr(cls)) return 0;
-    return r_msg2(cls, "sharedInstance", 0, 0, 0, 0);
+    return r_shared_instance_class(cls);
 }
 
 static uint64_t gl_icon_manager(uint64_t ctrl)

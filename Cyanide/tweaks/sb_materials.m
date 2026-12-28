@@ -266,7 +266,7 @@ static NSString *sbmat_recipe_name(uint64_t layer)
 // The Home Screen's root folder view (pages and dock). 0 when not found.
 static uint64_t sbmat_root_folder_view(void)
 {
-    uint64_t ctrl = r_msg2_main(r_class("SBIconController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t ctrl = r_shared_instance_main("SBIconController");
     uint64_t mgr = r_is_objc_ptr(ctrl) ? r_msg2_main(ctrl, "iconManager", 0, 0, 0, 0) : 0;
     uint64_t root = r_is_objc_ptr(mgr) ? r_msg2_main(mgr, "rootFolderController", 0, 0, 0, 0) : 0;
     return r_is_objc_ptr(root) ? r_msg2_main(root, "rootFolderView", 0, 0, 0, 0) : 0;
@@ -405,7 +405,7 @@ static void sbmat_reload_control_center(NSSet<NSString *> *names)
         ? r_msg2_main(manager, "embeddedDisplayWindowScene", 0, 0, 0, 0) : 0;
     uint64_t cc = r_is_objc_ptr(scene) && r_responds_main(scene, "controlCenterController")
         ? r_msg2_main(scene, "controlCenterController", 0, 0, 0, 0) : 0;
-    if (!r_is_objc_ptr(cc)) cc = r_msg2_main(r_class("SBControlCenterController"), "sharedInstanceIfExists", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(cc)) cc = r_shared_instance_main("SBControlCenterController");
     uint64_t vc = r_is_objc_ptr(cc) && r_responds_main(cc, "viewController") ? r_msg2_main(cc, "viewController", 0, 0, 0, 0) : 0;
     if (!r_is_objc_ptr(vc) && r_is_objc_ptr(cc)) vc = r_ivar_value(cc, "_viewController");
     bool loaded = r_is_objc_ptr(vc) && r_msg2_main(vc, "isViewLoaded", 0, 0, 0, 0);
@@ -421,7 +421,7 @@ static void sbmat_reload_control_center(NSSet<NSString *> *names)
 // blurred snapshot it reuses.
 static void sbmat_reload_home_backdrop(NSSet<NSString *> *names)
 {
-    uint64_t ui = r_msg2_main(r_class("SBUIController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t ui = r_shared_instance_main("SBUIController");
     uint64_t backdrop = r_is_objc_ptr(ui) ? r_ivar_value(ui, "_homeScreenBackdropView") : 0;
     uint64_t material = r_is_objc_ptr(backdrop) ? r_ivar_value(backdrop, "_materialView") : 0;
     NSString *recipe = r_is_objc_ptr(material) ? sbmat_recipe_name(r_msg2_main(material, "layer", 0, 0, 0, 0)) : nil;

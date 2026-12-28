@@ -46,7 +46,7 @@ bool powercuff_apply(const char *level)
         printf("[POWERCUFF] CPMSHelper=0x%llx\n", cls);
         usleep(50000);
 
-        uint64_t helper = r_msg2(cls, "sharedInstance", 0, 0, 0, 0);
+        uint64_t helper = r_shared_instance_class(cls);
         if (!helper) { printf("[POWERCUFF] +sharedInstance returned nil\n"); break; }
         printf("[POWERCUFF] helper=0x%llx\n", helper);
         usleep(50000);

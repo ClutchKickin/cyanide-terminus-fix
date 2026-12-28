@@ -135,7 +135,7 @@ bool lara_debug_overlay_enable_in_session(CGRect screenBounds)
         // A second gesture recognizer would only double-fire; just resize.
         uint64_t clsOverlay = r_class("UIDebuggingInformationOverlay");
         if (r_is_objc_ptr(clsOverlay))
-            lara_debug_overlay_size(r_msg2_main(clsOverlay, "overlay", 0, 0, 0, 0), screenBounds);
+            lara_debug_overlay_size(r_responds_main(clsOverlay, "overlay") ? r_msg2_main(clsOverlay, "overlay", 0, 0, 0, 0) : 0, screenBounds);
         printf("[LARA] debug overlay already enabled in this SpringBoard\n");
         return true;
     }
@@ -154,12 +154,12 @@ bool lara_debug_overlay_enable_in_session(CGRect screenBounds)
         return false;
     }
 
-    uint64_t workspace = r_msg2_main(clsWorkspace, "sharedInstance", 0, 0, 0, 0);
+    uint64_t workspace = r_shared_instance_class_main(clsWorkspace);
     uint64_t scene = r_is_objc_ptr(workspace) ? r_msg2_main(workspace, "mainWindowScene", 0, 0, 0, 0) : 0;
     uint64_t app = r_msg2_main(clsApp, "sharedApplication", 0, 0, 0, 0);
     uint64_t statusBar = (r_is_objc_ptr(app) && r_responds(app, "statusBarForEmbeddedDisplay"))
         ? r_msg2_main(app, "statusBarForEmbeddedDisplay", 0, 0, 0, 0) : 0;
-    uint64_t target = r_msg2_main(clsHandler, "mainHandler", 0, 0, 0, 0);
+    uint64_t target = r_responds_main(clsHandler, "mainHandler") ? r_msg2_main(clsHandler, "mainHandler", 0, 0, 0, 0) : 0;
     if (!r_is_objc_ptr(scene) || !r_is_objc_ptr(statusBar) || !r_is_objc_ptr(target)) {
         printf("[LARA] debug overlay: scene=0x%llx statusBar=0x%llx handler=0x%llx — nothing changed\n",
                scene, statusBar, target);

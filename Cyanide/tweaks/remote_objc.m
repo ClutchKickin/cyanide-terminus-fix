@@ -1239,6 +1239,46 @@ bool r_responds_main(uint64_t obj, const char *selName)
     return (r & 0xff) != 0;
 }
 
+uint64_t r_shared_instance_class(uint64_t cls)
+{
+    if (!r_is_objc_ptr(cls)) return 0;
+    if (r_responds(cls, "sharedInstanceIfExists")) {
+        uint64_t inst = r_msg2(cls, "sharedInstanceIfExists", 0, 0, 0, 0);
+        if (r_is_objc_ptr(inst)) return inst;
+    }
+    if (r_responds(cls, "sharedInstance")) {
+        uint64_t inst = r_msg2(cls, "sharedInstance", 0, 0, 0, 0);
+        if (r_is_objc_ptr(inst)) return inst;
+    }
+    return 0;
+}
+
+uint64_t r_shared_instance(const char *clsName)
+{
+    if (!clsName) return 0;
+    return r_shared_instance_class(r_class(clsName));
+}
+
+uint64_t r_shared_instance_class_main(uint64_t cls)
+{
+    if (!r_is_objc_ptr(cls)) return 0;
+    if (r_responds(cls, "sharedInstanceIfExists")) {
+        uint64_t inst = r_msg2_main(cls, "sharedInstanceIfExists", 0, 0, 0, 0);
+        if (r_is_objc_ptr(inst)) return inst;
+    }
+    if (r_responds(cls, "sharedInstance")) {
+        uint64_t inst = r_msg2_main(cls, "sharedInstance", 0, 0, 0, 0);
+        if (r_is_objc_ptr(inst)) return inst;
+    }
+    return 0;
+}
+
+uint64_t r_shared_instance_main(const char *clsName)
+{
+    if (!clsName) return 0;
+    return r_shared_instance_class_main(r_class(clsName));
+}
+
 uint64_t r_ivar_value(uint64_t obj, const char *ivarName)
 {
     if (!r_is_objc_ptr(obj)) return 0;

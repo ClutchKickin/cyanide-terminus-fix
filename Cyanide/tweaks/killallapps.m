@@ -151,7 +151,7 @@ bool killallapps_apply_in_session(int *outKilled)
         printf("[KILLALL] SBApplicationController class missing\n");
         return false;
     }
-    uint64_t inst = r_msg2_main(SBAC, "sharedInstance", 0, 0, 0, 0);
+    uint64_t inst = r_shared_instance_class_main(SBAC);
     if (!r_is_objc_ptr(inst)) {
         printf("[KILLALL] sharedInstance nil\n");
         return false;

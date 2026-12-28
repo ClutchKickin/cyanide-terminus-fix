@@ -532,7 +532,7 @@ static int nano_registry_steer_alias_in_remote_process(const char *processName)
             goto out;
         }
 
-        uint64_t controller = r_msg2(discoveryClass, "sharedInstance", 0, 0, 0, 0);
+        uint64_t controller = r_shared_instance_class(discoveryClass);
         if (!r_is_objc_ptr(controller)) {
             log_user("[NANO-STEER] %s NRDeviceDiscoveryController sharedInstance is nil.\n",
                      processName);

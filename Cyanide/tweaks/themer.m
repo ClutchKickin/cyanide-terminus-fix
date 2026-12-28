@@ -556,7 +556,7 @@ static int themer_seed_iconservices_cache(const char *bundle,
     r_msg2(bid, "release", 0, 0, 0, 0);
     if (!r_is_objc_ptr(icon)) return 0;
 
-    uint64_t mgr = r_msg2(mgrCls, "sharedInstance", 0, 0, 0, 0);
+    uint64_t mgr = r_shared_instance_class(mgrCls);
     uint64_t createdIcon = icon;
     uint64_t registered = (r_is_objc_ptr(mgr) &&
                            r_responds_main(mgr, "findOrRegisterIcon:"))

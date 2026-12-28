@@ -478,7 +478,7 @@ static uint64_t rc_icon_controller(void)
 {
     uint64_t cls = r_class("SBIconController");
     if (!cls) return 0;
-    return r_msg(cls, r_sel("sharedInstance"), 0, 0, 0, 0);
+    return r_shared_instance_class(cls);
 }
 
 static uint64_t rc_icon_manager_for(uint64_t ctrl)

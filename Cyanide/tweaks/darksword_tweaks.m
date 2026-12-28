@@ -627,7 +627,7 @@ bool darksword_tweak_disable_app_library_in_session(void)
     printf("[DST:APPLIB] disabling app library\n");
 
     uint64_t clsIC = r_class("SBIconController");
-    uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t ctrl = r_shared_instance_class(clsIC);
     uint64_t mgr = ds_try_msg0(ctrl, "iconManager");
     uint64_t rootFC = ds_try_msg0(mgr, "rootFolderController");
     if (!r_is_objc_ptr(rootFC)) {
@@ -787,7 +787,7 @@ bool darksword_tweak_disable_icon_fly_in_in_session(void)
 // cheap and setting is rare). Must run before the getters are forced to NO.
 static int ds_dots_reset_apps(void)
 {
-    uint64_t ctrl = r_msg2(r_class("SBApplicationController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t ctrl = r_shared_instance("SBApplicationController");
     uint64_t list = r_is_objc_ptr(ctrl) && r_responds(ctrl, "allApplications")
         ? r_msg2_main_retained(ctrl, "allApplications") : 0;
     if (!r_is_objc_ptr(list)) {
@@ -813,7 +813,7 @@ static int ds_dots_reset_apps(void)
 // the dock.
 static int ds_dots_refresh_icons(void)
 {
-    uint64_t ctrl = r_msg2_main(r_class("SBIconController"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t ctrl = r_shared_instance_main("SBIconController");
     uint64_t mgr = r_is_objc_ptr(ctrl) ? r_msg2_main(ctrl, "iconManager", 0, 0, 0, 0) : 0;
     uint64_t root = r_is_objc_ptr(mgr) ? r_msg2_main(mgr, "rootFolderController", 0, 0, 0, 0) : 0;
     uint64_t rootView = r_is_objc_ptr(root) ? r_msg2_main(root, "rootFolderView", 0, 0, 0, 0) : 0;
@@ -1369,7 +1369,7 @@ bool darksword_tweak_double_tap_to_lock_in_session(void)
 
     bool ok = false;
     uint64_t clsIC = r_class("SBIconController");
-    uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t ctrl = r_shared_instance_class(clsIC);
     uint64_t mgr = ds_try_msg0(ctrl, "iconManager");
     uint64_t rootFC = ds_try_msg0(mgr, "rootFolderController");
     uint64_t homeView = ds_try_msg0(rootFC, "view");
@@ -1594,7 +1594,7 @@ static int ds_remove_double_tap_to_lock(void)
     int removed = 0;
 
     uint64_t clsIC = r_class("SBIconController");
-    uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t ctrl = r_shared_instance_class(clsIC);
     uint64_t rootFC = ds_try_msg0(ds_try_msg0(ctrl, "iconManager"), "rootFolderController");
     if (r_is_objc_ptr(rootFC) &&
         r_responds(rootFC, "iconListViewCount") && r_responds(rootFC, "iconListViewAtIndex:")) {
@@ -1684,7 +1684,7 @@ bool darksword_tweak_undo_in_session(DSTweak tweak)
         ds_remove_double_tap_to_lock();
     } else if (tweak == DSTweakAppLibrary && restored > 0) {
         uint64_t clsIC = r_class("SBIconController");
-        uint64_t ctrl = r_is_objc_ptr(clsIC) ? r_msg2(clsIC, "sharedInstance", 0, 0, 0, 0) : 0;
+        uint64_t ctrl = r_shared_instance_class(clsIC);
         uint64_t rootFC = ds_try_msg0(ds_try_msg0(ctrl, "iconManager"), "rootFolderController");
         ds_refresh_root_folder_after_app_library_change(rootFC, ds_try_msg0(rootFC, "rootFolderView"));
     }

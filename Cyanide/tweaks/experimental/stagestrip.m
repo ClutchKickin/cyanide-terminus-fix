@@ -452,7 +452,7 @@ static int stagestrip_collect_apps(StripAppEntry *out, int maxOut)
     uint64_t SBAC = r_class("SBApplicationController");
     if (!r_is_objc_ptr(SBAC)) { printf("[STAGE] collect: SBApplicationController missing\n"); return 0; }
 
-    uint64_t inst = r_msg2_main(SBAC, "sharedInstance", 0, 0, 0, 0);
+    uint64_t inst = r_shared_instance_class_main(SBAC);
     if (!r_is_objc_ptr(inst)) { printf("[STAGE] collect: sharedInstance nil\n"); return 0; }
 
     uint64_t apps = r_msg2_main(inst, "runningApplications", 0, 0, 0, 0);
@@ -584,8 +584,7 @@ static uint64_t stagestrip_fetch_icon_image(const char *bid)
         if (!gStripIconCacheTriedSBIC) {
             gStripIconCacheTriedSBIC = 1;
             uint64_t SBIC = r_class("SBIconController");
-            uint64_t ic = r_is_objc_ptr(SBIC)
-                ? r_msg2_main(SBIC, "sharedInstance", 0, 0, 0, 0) : 0;
+            uint64_t ic = r_shared_instance_class_main(SBIC);
             uint64_t mgr = r_is_objc_ptr(ic) && r_responds(ic, "iconManager")
                 ? r_msg2_main(ic, "iconManager", 0, 0, 0, 0) : 0;
             gStripIconCacheModel = r_is_objc_ptr(mgr) && r_responds(mgr, "iconModel")
@@ -1035,11 +1034,11 @@ static bool stagestrip_assert_live_rendering_for_scene(uint64_t scene, const cha
     if (!r_is_objc_ptr(scene)) return false;
 
     uint64_t providerCls = r_class("SBFAlwaysOnLiveRenderingAssertionProvider");
-    if (!r_is_objc_ptr(providerCls) || !r_responds(providerCls, "sharedInstance")) {
+    uint64_t provider = r_shared_instance_class_main(providerCls);
+    if (!r_is_objc_ptr(provider)) {
         printf("[STAGE] live-render: assertion provider missing\n");
         return false;
     }
-    uint64_t provider = r_msg2_main(providerCls, "sharedInstance", 0, 0, 0, 0);
     if (!r_is_objc_ptr(provider) ||
         !r_responds(provider, "acquireLiveRenderingAssertionForFBSScene:reason:")) {
         printf("[STAGE] live-render: provider cannot assert FBSScene\n");
@@ -1601,9 +1600,7 @@ static void stagestrip_update_foreground_attribution(StripScenePick *picks, int 
     if (added <= 0) return;
 
     uint64_t Attribution = r_class("SBBackgroundActivityAttributionManager");
-    uint64_t attribution = r_is_objc_ptr(Attribution) && r_responds(Attribution, "sharedInstance")
-        ? r_msg2_main(Attribution, "sharedInstance", 0, 0, 0, 0)
-        : 0;
+    uint64_t attribution = r_shared_instance_class_main(Attribution);
     if (r_is_objc_ptr(attribution) &&
         r_responds(attribution, "updateForegroundApplicationSceneHandles:withOptions:completion:")) {
         printf("[STAGE] attribution: foreground handles=%d set=0x%llx mgr=0x%llx\n",
@@ -1907,8 +1904,7 @@ static int stagestrip_collect_recent_bids(char out[][128], int maxOut)
     for (int i = 0; i < maxOut; i++) out[i][0] = '\0';
 
     uint64_t cls = r_class("SBMainSwitcherControllerCoordinator");
-    uint64_t coord = r_is_objc_ptr(cls)
-        ? r_msg2_main(cls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t coord = r_shared_instance_class_main(cls);
     if (!r_is_objc_ptr(coord) || !r_responds(coord, "recentAppLayouts")) return 0;
 
     uint64_t layoutsArr = r_msg2_main(coord, "recentAppLayouts", 0, 0, 0, 0);

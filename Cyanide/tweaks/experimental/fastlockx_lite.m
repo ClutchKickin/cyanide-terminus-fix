@@ -61,7 +61,7 @@ static uint64_t flx_shared_instance(const char *className)
 {
     uint64_t cls = r_class(className);
     if (!r_is_objc_ptr(cls)) return 0;
-    return r_msg2(cls, "sharedInstance", 0, 0, 0, 0);
+    return r_shared_instance_class(cls);
 }
 
 static bool flx_bool_message(uint64_t obj, const char *selName, bool *outValue)

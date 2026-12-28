@@ -572,11 +572,28 @@ bool floatingdock_apply_in_session(void)
         log_user("[FLOATING-DOCK] The iPad Dock is still active in SpringBoard.\n");
         return true;
     }
-    // iOS 27's factory checks for iPad hardware itself, so opening the class
-    // gates below would patch SpringBoard and still get no Dock.
+    // iOS 27: the stock factory checks for iPad hardware itself, so the class
+    // gates alone may not be enough. Probe the pieces this tweak depends on
+    // first: if one is gone, say which and change nothing; if all are there,
+    // run the normal (fully guarded) path, which restores everything again if
+    // SpringBoard still declines to create a controller.
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27) {
-        log_user("[FLOATING-DOCK] iPad Dock isn't adapted to iOS 27 yet. Nothing changed.\n");
-        return false;
+        uint64_t controllerCls = r_class("SBFloatingDockController");
+        uint64_t iconControllerCls = r_class("SBIconController");
+        uint64_t workspaceCls = r_class("SBMainWorkspace");
+        uint64_t coverSheetCls = r_class("SBCoverSheetPrimarySlidingViewController");
+        bool gate = r_is_objc_ptr(controllerCls) &&
+            floatingdock_class_method(controllerCls, r_sel("isFloatingDockSupported")) != 0;
+        bool factory = r_is_objc_ptr(iconControllerCls) &&
+            r_responds(iconControllerCls, "createFloatingDockControllerForWindowScene:");
+        bool workspace = r_shared_instance_class(workspaceCls) != 0;
+        bool donor = floatingdock_instance_method(coverSheetCls, r_sel("_canShowWhileLocked")) != 0;
+        printf("[FLOATING-DOCK] iOS 27 probe: class=%d gate=%d factory=%d workspace=%d donor=%d\n",
+               r_is_objc_ptr(controllerCls), gate, factory, workspace, donor);
+        if (!r_is_objc_ptr(controllerCls) || !gate || !factory || !workspace || !donor) {
+            log_user("[FLOATING-DOCK] iPad Dock can't run on this iOS 27 build: SpringBoard is missing a piece it needs. Nothing changed.\n");
+            return false;
+        }
     }
 
     uint64_t controllerCls = r_class("SBFloatingDockController");
@@ -594,10 +611,10 @@ bool floatingdock_apply_in_session(void)
         return false;
     }
 
-    uint64_t workspace = r_msg2(workspaceCls, "sharedInstance", 0, 0, 0, 0);
+    uint64_t workspace = r_shared_instance_class(workspaceCls);
     uint64_t scene = r_is_objc_ptr(workspace) && r_responds(workspace, "mainWindowScene")
         ? r_msg2(workspace, "mainWindowScene", 0, 0, 0, 0) : 0;
-    uint64_t iconController = r_msg2(iconControllerCls, "sharedInstance", 0, 0, 0, 0);
+    uint64_t iconController = r_shared_instance_class(iconControllerCls);
     uint64_t sceneDelegate = r_is_objc_ptr(scene) && r_responds(scene, "delegate")
         ? r_msg2(scene, "delegate", 0, 0, 0, 0) : 0;
     uint64_t sceneContext = r_is_objc_ptr(sceneDelegate) && r_responds(sceneDelegate, "_sbWindowSceneContext")
@@ -795,15 +812,14 @@ static bool floatingdock_recover_session(void)
 
     uint64_t workspaceCls = r_class("SBMainWorkspace");
     uint64_t iconControllerCls = r_class("SBIconController");
-    uint64_t workspace = r_is_objc_ptr(workspaceCls) ? r_msg2(workspaceCls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t workspace = r_shared_instance_class(workspaceCls);
     uint64_t scene = r_is_objc_ptr(workspace) && r_responds(workspace, "mainWindowScene")
         ? r_msg2(workspace, "mainWindowScene", 0, 0, 0, 0) : 0;
     uint64_t sceneDelegate = r_is_objc_ptr(scene) && r_responds(scene, "delegate")
         ? r_msg2(scene, "delegate", 0, 0, 0, 0) : 0;
     uint64_t sceneContext = r_is_objc_ptr(sceneDelegate) && r_responds(sceneDelegate, "_sbWindowSceneContext")
         ? r_msg2(sceneDelegate, "_sbWindowSceneContext", 0, 0, 0, 0) : 0;
-    uint64_t iconController = r_is_objc_ptr(iconControllerCls)
-        ? r_msg2(iconControllerCls, "sharedInstance", 0, 0, 0, 0) : 0;
+    uint64_t iconController = r_shared_instance_class(iconControllerCls);
     uint64_t stockContainer = r_is_objc_ptr(iconController) ? floatingdock_stock_container(iconController) : 0;
     if (!r_is_objc_ptr(sceneContext) || !r_is_objc_ptr(stockContainer)) {
         printf("[FLOATING-DOCK] recover: scene context 0x%llx / stock Dock 0x%llx not found\n",

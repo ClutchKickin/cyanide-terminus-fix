@@ -92,6 +92,15 @@ uint64_t r_perform_main(uint64_t obj, uint64_t sel, uint64_t object, bool wait);
 uint64_t r_cfstr(const char *s);
 uint64_t r_nsstr_retained(const char *s);
 bool     r_responds(uint64_t obj, const char *selName);
+// Safe singleton lookup for a class: tries +sharedInstanceIfExists first, then
+// +sharedInstance only when the class actually implements it. Never sends an
+// unrecognised selector (that would abort the target); returns 0 when neither
+// accessor exists or both return nil. The *_class forms take an already
+// resolved class; the *_main forms dispatch on the target's main thread.
+uint64_t r_shared_instance(const char *clsName);
+uint64_t r_shared_instance_class(uint64_t cls);
+uint64_t r_shared_instance_main(const char *clsName);
+uint64_t r_shared_instance_class_main(uint64_t cls);
 // Schedules [obj selName:a0] on the target's main run loop after `delay`
 // seconds, with a0 (≤ 8 bytes, e.g. a BOOL) or no argument (a0 = NULL).
 enum { R_DELAY_NOT_SCHEDULED = 0, R_DELAY_SCHEDULED = 1, R_DELAY_UNKNOWN = 2 };

@@ -466,7 +466,7 @@ static bool livewp_create_player(NSString *videoPath)
     }
 
     uint64_t audioStartUs = livewp_now_us();
-    uint64_t session = r_msg2_main(r_class("AVAudioSession"), "sharedInstance", 0, 0, 0, 0);
+    uint64_t session = r_shared_instance_main("AVAudioSession");
     if (r_is_objc_ptr(session)) {
         uint64_t cat = r_nsstr_retained("AVAudioSessionCategoryAmbient");
         if (r_is_objc_ptr(cat)) {

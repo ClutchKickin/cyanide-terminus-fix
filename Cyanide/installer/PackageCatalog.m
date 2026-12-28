@@ -569,7 +569,7 @@ static const NSInteger kSecAutomationBanners = SectionAutomationBanners;
 
             [[Package alloc] initWithIdentifier:@"com.lara.springboard-tools"
                                            name:@"SpringBoard Tools"
-                               shortDescription:iosMajor >= 27 ? @"Not adapted to iOS 27 yet" : @"Your dock, folder and Control Center look"
+                               shortDescription:iosMajor >= 27 ? @"Dock, folder and Control Center look (experimental on iOS 27)" : @"Your dock, folder and Control Center look"
                                 longDescription:@"Applies the look set in Settings → Lara → SpringBoard Tools (dock, folders, Control Center, notifications, app switcher) together with the other tweaks, so it comes back with Apply Tweaks after a respring."
                                         version:version
                                          author:@"kolbicz"

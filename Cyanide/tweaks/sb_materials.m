@@ -303,9 +303,10 @@ static bool sbmat_reload_view(uint64_t view, bool setWeighting)
     NSString *recipe = r_is_objc_ptr(layer) && r_responds_main(layer, "setRecipeName:") ? sbmat_recipe_name(layer) : nil;
     if (!recipe) return false;
     uint64_t str = r_cfstr(recipe.UTF8String);
-    uint64_t before = r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0);
+    bool hasSettings = r_responds_main(layer, "_recipeSettings");
+    uint64_t before = hasSettings ? r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0) : 0;
     r_msg2_main(layer, "setRecipeName:", str, 0, 0, 0);
-    uint64_t after = r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0);
+    uint64_t after = hasSettings ? r_msg2_main(layer, "_recipeSettings", 0, 0, 0, 0) : 0;
     sbmat_cfrelease(str);
     bool disabled = [g_sbmat_disabled containsObject:recipe];
     // Back on before reconfiguring, in case an earlier Disabled switched it off.

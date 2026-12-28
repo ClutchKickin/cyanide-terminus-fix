@@ -1974,11 +1974,13 @@ static uint64_t axn_app_icon_image(const char *bundle)
 
     double scale = 3.0;
     int format = 0;
-    uint64_t image = r_msg2_main_raw(UIImage, "_applicationIconImageForBundleIdentifier:format:scale:",
-                                     &nsBundle, sizeof(nsBundle),
-                                     &format, sizeof(format),
-                                     &scale, sizeof(scale),
-                                     NULL, 0);
+    uint64_t image = r_responds_main(UIImage, "_applicationIconImageForBundleIdentifier:format:scale:")
+        ? r_msg2_main_raw(UIImage, "_applicationIconImageForBundleIdentifier:format:scale:",
+                          &nsBundle, sizeof(nsBundle),
+                          &format, sizeof(format),
+                          &scale, sizeof(scale),
+                          NULL, 0)
+        : 0;
     axn_release_remote_obj(nsBundle);
 
     if (r_is_objc_ptr(image) && r_responds_main(image, "imageWithRenderingMode:")) {
@@ -2038,7 +2040,8 @@ static uint64_t axn_find_badged_icon_view(uint64_t root, int depth, int *budget)
 static uint64_t axn_image_from_badged_icon_view(uint64_t iconHostView)
 {
     if (!r_is_objc_ptr(iconHostView)) return 0;
-    uint64_t prominent = r_msg2(iconHostView, "_prominentImageView", 0, 0, 0, 0);
+    uint64_t prominent = r_responds(iconHostView, "_prominentImageView")
+        ? r_msg2(iconHostView, "_prominentImageView", 0, 0, 0, 0) : 0;
     if (!r_is_objc_ptr(prominent)) return 0;
     uint64_t image = r_msg2(prominent, "image", 0, 0, 0, 0);
     return r_is_objc_ptr(image) ? image : 0;
@@ -2056,14 +2059,15 @@ static uint64_t axn_extract_icon_from_cell(uint64_t cell, char *sourceOut, size_
     uint64_t lookView = 0;
     if (r_is_objc_ptr(contentVC)) {
         lookView = axn_ivar_value_cached(contentVC, AXNIvarLookView, "_lookView");
-        if (!r_is_objc_ptr(lookView)) lookView = r_msg2(contentVC, "_lookView", 0, 0, 0, 0);
+        if (!r_is_objc_ptr(lookView) && r_responds(contentVC, "_lookView"))
+            lookView = r_msg2(contentVC, "_lookView", 0, 0, 0, 0);
     }
 
     uint64_t contentView = 0;
     if (r_is_objc_ptr(lookView)) {
         contentView = axn_ivar_value_cached(lookView, AXNIvarNotificationContentView,
                                             "_notificationContentView");
-        if (!r_is_objc_ptr(contentView)) {
+        if (!r_is_objc_ptr(contentView) && r_responds(lookView, "_notificationContentView")) {
             contentView = r_msg2(lookView, "_notificationContentView", 0, 0, 0, 0);
         }
     }

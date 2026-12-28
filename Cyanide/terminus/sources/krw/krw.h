@@ -91,6 +91,12 @@ FOUNDATION_EXPORT int krw_kzero64(uint64_t kaddr);
 FOUNDATION_EXPORT int krw_kwrite64_exact(uint64_t kaddr, uint64_t value);
 /// Drains every delayed ANE unload queued before this serialized call.
 FOUNDATION_EXPORT int krw_transport_quiesce(uint32_t timeout_ms);
+/// mtefix24: adaptive ANE operation settle (microseconds slept after each ANE
+/// load/unload). 2000 us on a settled, cool system; 5000 us during the
+/// post-boot window, in Low Power Mode or when the device is warm. Values
+/// outside [1000, 25000] are ignored.
+FOUNDATION_EXPORT void krw_transport_set_ane_settle_us(uint32_t settle_us);
+FOUNDATION_EXPORT uint32_t krw_transport_ane_settle_us(void);
 FOUNDATION_EXPORT int krw_kwritebuf(uint64_t kaddr,
                                     const void *input,
                                     size_t size);

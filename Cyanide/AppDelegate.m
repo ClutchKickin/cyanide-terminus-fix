@@ -66,6 +66,14 @@ static dispatch_source_t g_sigterm_source;
     cyanide_launch_trace("didFinishLaunching: entry");
     [self logBootIdentity];
     settings_register_defaults();
+    // mtefix24: if the previous run never reached its @finally (panic, crash
+    // or kill mid-stage), surface the stage breadcrumb once and clear it.
+    {
+        NSString *interruptedRun = settings_take_interrupted_run_notice();
+        if (interruptedRun.length) {
+            log_user("[RECOVERY] %s\n", interruptedRun.UTF8String);
+        }
+    }
     darksword_layout_prepare_device_info();   // UIKit, so here on main
     log_set_verbose(YES);
     ds_keepalive_apply_enabled([[NSUserDefaults standardUserDefaults] boolForKey:kSettingsKeepAlive]);

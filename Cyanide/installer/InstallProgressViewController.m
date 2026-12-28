@@ -163,6 +163,16 @@
     if (self.completed) return;
     NSString *text = note.userInfo[kSettingsApplyStatusTextKey];
     self.statusLabel.text = text.length ? text : @"Running — stay here until complete.";
+    // mtefix24: while the run waits out the post-boot settle window, the
+    // footer button becomes "Run Now" and skips the remaining wait.
+    if (settings_run_boot_settle_waiting()) {
+        [self.retryButton setTitle:@"Run Now" forState:UIControlStateNormal];
+        self.retryButton.hidden = NO;
+        self.retryButtonWidth.constant = 84.0;
+    } else if (!self.retryButton.hidden) {
+        self.retryButton.hidden = YES;
+        self.retryButtonWidth.constant = 0.0;
+    }
 }
 
 - (void)didReceiveCompleteNotification:(NSNotification *)note
@@ -205,6 +215,14 @@
 
 - (void)didTapRetry
 {
+    // mtefix24: "Run Now" during the post-boot settle wait — skip the rest of
+    // the wait; the run itself is already starting (the button hides as soon
+    // as the gate posts its next status).
+    if (settings_run_boot_settle_waiting()) {
+        settings_run_boot_settle_override();
+        self.statusLabel.text = @"Starting now…";
+        return;
+    }
     // Re-arm the progress UI and re-run the chain in the same mode as the
     // last invocation. The next completion notification lands back in
     // didReceiveCompleteNotification: and updates this screen again.

@@ -60,6 +60,7 @@
 #import "tweaks/sb_materials.h"
 #import <CoreMotion/CoreMotion.h>
 #import <os/lock.h>
+#import <os/proc.h>   // mtefix24: os_proc_available_memory() pre-flight headroom
 
 #import <objc/runtime.h>
 #import <objc/objc-sync.h>
@@ -807,6 +808,9 @@ static volatile int g_livewp_live_stop_requested = 0;
 static void settings_mark_tweak_applied(NSString *key, BOOL applied);
 static BOOL settings_sbtools_has_changes(NSUserDefaults *d);
 static void settings_notify_package_queue_changed_async(void);
+// mtefix24: last-run stage breadcrumb (defined with the pre-flight helpers).
+static void settings_run_breadcrumb_write(NSUInteger step, NSUInteger total, const char *message);
+static void settings_run_breadcrumb_clear(void);
 
 static BOOL settings_gravity_motion_can_remote_call(uint64_t generation,
                                                     CMMotionManager *manager)
@@ -3074,6 +3078,9 @@ static void settings_progress(NSUInteger *step, NSUInteger total, const char *me
     if (!step || !message) return;
     settings_stage_open(message);
     (*step)++;
+    // mtefix24: record the active stage before it runs, so a panic / kill
+    // mid-run leaves a readable breadcrumb for the next launch.
+    settings_run_breadcrumb_write(*step, total, message);
     log_user("[RUN %lu/%lu] %s\n",
              (unsigned long)*step,
              (unsigned long)total,
@@ -3712,7 +3719,14 @@ static void settings_safe_detach_duo_session_async(void)
 //    pm_with_launchd_session("file browser root read")) was the hidden launchd
 //    hijack: unreadable container metadata made THIS action warm a launchd
 //    RemoteCall session mid-scan. It is gone — metadata is read by mobile
-//    only; containers mobile cannot read are skipped (pure userland I/O).
+//    only (pure userland I/O, never as root through launchd).
+//  - mtefix24: the container metadata plist is owned by _installd/root (0600),
+//    so mobile cannot read it — mtefix23 skipped all 393 containers. The prefs
+//    plists inside <UUID>/Library/Preferences/ ARE owned by mobile:mobile, so
+//    when metadata is unreadable the action scans that directory directly for
+//    reverse-DNS app domains (>= 2 dots, never com.apple.* / group.* /
+//    GlobalPreferences / MobileMeAccounts / widget-configuration, never
+//    Cyanide itself) and edits them with the same helper as the metadata path.
 //  - Only /var/mobile/Containers/Data/Application containers whose metadata
 //    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
 //    skipped, as is any container whose metadata or preferences plist cannot
@@ -3984,6 +3998,241 @@ static void settings_app_ui_restore_launchd(const char *when)
     pm_teardown_fastkill_session_for_terminate(when ?: "3rd-party app UI");
 }
 
+// mtefix24: counters for one 3rd-Party App UI pass.
+typedef struct {
+    NSUInteger patched;
+    NSUInteger already;
+    NSUInteger skipped;
+    NSUInteger failed;
+    NSUInteger backedUp;
+    NSUInteger unreadablePrefs;
+    NSUInteger fallbackPlists;
+    BOOL cleanedOwn;
+} settings_app_ui_stats_t;
+
+// mtefix24: preference files that never belong to an app's own domain.
+static BOOL settings_app_ui_is_system_pref_name(NSString *name)
+{
+    if (![name isKindOfClass:NSString.class] || name.length == 0) return YES;
+    if ([name hasPrefix:@"."]) return YES;
+    if ([name isEqualToString:@"GlobalPreferences.plist"] ||
+        [name isEqualToString:@"MobileMeAccounts.plist"] ||
+        [name isEqualToString:@"widget-configuration.plist"]) return YES;
+    return NO;
+}
+
+// mtefix24: a preferences filename is only treated as an app domain when its
+// stem looks like a reverse-DNS bundle id: at least two dots, ASCII
+// alphanumerics/dot/dash/underscore only, never com.apple.* or a group domain.
+static BOOL settings_app_ui_bundle_stem_valid(NSString *stem)
+{
+    if (![stem isKindOfClass:NSString.class] || stem.length < 5 || stem.length > 200) return NO;
+    if ([stem hasPrefix:@"com.apple."] || [stem hasPrefix:@"group."]) return NO;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"];
+    if ([stem rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return NO;
+    NSArray<NSString *> *parts = [stem componentsSeparatedByString:@"."];
+    if (parts.count < 3) return NO;
+    for (NSString *part in parts) {
+        if (part.length == 0) return NO;
+    }
+    return YES;
+}
+
+// mtefix24: edit one app's preferences plist. Shared by the metadata path and
+// the preferences-direct fallback so both do the exact same safe write (atomic
+// binary plist, original owner/mode restored, backup before the first edit).
+// Never touches com.apple.* / group domains; strips the key from Cyanide's own
+// plist instead of setting it.
+static void settings_app_ui_edit_plist(NSString *plistPath,
+                                       NSString *bundleID,
+                                       NSString *ownBundleID,
+                                       BOOL force,
+                                       settings_app_ui_stats_t *st)
+{
+    static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
+    if (!plistPath.length || !bundleID.length || !st) return;
+
+    if (settings_app_ui_is_own_bundle(bundleID, ownBundleID)) {
+        // mtefix22: never patch Cyanide itself. If a previous run left
+        // AppleUserInterfaceIdiom in Cyanide's own prefs plist, strip it
+        // (with a backup of the current bytes).
+        NSData *ownData = [NSData dataWithContentsOfFile:plistPath];
+        if (ownData.length) {
+            id ownObj = [NSPropertyListSerialization propertyListWithData:ownData
+                                                                 options:NSPropertyListMutableContainersAndLeaves
+                                                                  format:NULL
+                                                                   error:NULL];
+            if ([ownObj isKindOfClass:NSMutableDictionary.class] &&
+                ((NSMutableDictionary *)ownObj)[kIdiomKey]) {
+                NSMutableDictionary *ownDict = (NSMutableDictionary *)ownObj;
+                [ownDict removeObjectForKey:kIdiomKey];
+                settings_backup_data_if_missing(ownData, plistPath, @"AppUI",
+                                                [bundleID stringByAppendingString:@".plist"]);
+                NSData *ownOut = [NSPropertyListSerialization dataWithPropertyList:ownDict
+                                                                            format:NSPropertyListBinaryFormat_v1_0
+                                                                           options:0
+                                                                             error:NULL];
+                struct stat ownBefore = {0};
+                BOOL ownHadFile = (stat(plistPath.UTF8String, &ownBefore) == 0);
+                if (ownOut.length &&
+                    [ownOut writeToFile:plistPath options:NSDataWritingAtomic error:NULL]) {
+                    if (ownHadFile) {
+                        chown(plistPath.UTF8String, ownBefore.st_uid, ownBefore.st_gid);
+                        chmod(plistPath.UTF8String, ownBefore.st_mode & 07777);
+                    }
+                    printf("[APPUI] removed AppleUserInterfaceIdiom from Cyanide's own preferences plist (%s)\n",
+                           bundleID.UTF8String);
+                    st->cleanedOwn = YES;
+                } else {
+                    printf("[APPUI] could not clean Cyanide's own preferences plist (%s)\n",
+                           bundleID.UTF8String);
+                }
+            }
+        }
+        st->skipped++;
+        return;
+    }
+    if ([bundleID hasPrefix:@"com.apple."] ||
+        [bundleID hasPrefix:@"group.com.apple."] ||
+        [bundleID containsString:@"/"] ||
+        [bundleID containsString:@".."]) {
+        st->skipped++;
+        return;
+    }
+
+    NSString *prefsDir = plistPath.stringByDeletingLastPathComponent;
+    BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:plistPath];
+    NSMutableDictionary *plist = nil;
+    NSData *originalData = nil;
+    if (existed) {
+        NSData *data = [NSData dataWithContentsOfFile:plistPath];
+        originalData = data;
+        id obj = data.length
+            ? [NSPropertyListSerialization propertyListWithData:data
+                                                        options:NSPropertyListMutableContainersAndLeaves
+                                                         format:NULL
+                                                          error:NULL]
+            : nil;
+        if (![obj isKindOfClass:NSMutableDictionary.class]) {
+            if (st->unreadablePrefs < 8) {
+                printf("[APPUI] skip %s: preferences unreadable or not a dictionary\n",
+                       bundleID.UTF8String);
+            }
+            st->unreadablePrefs++;
+            st->skipped++;
+            return;
+        }
+        plist = (NSMutableDictionary *)obj;
+    } else {
+        if (!force) { st->skipped++; return; }   // nothing to restore
+        plist = [NSMutableDictionary dictionary];
+    }
+
+    id current = plist[kIdiomKey];
+    if (force) {
+        if ([current isKindOfClass:NSNumber.class] &&
+            [(NSNumber *)current intValue] == 0) {
+            st->already++;
+            return;
+        }
+        plist[kIdiomKey] = @(0);
+    } else {
+        if (!current) { st->skipped++; return; }
+        [plist removeObjectForKey:kIdiomKey];
+    }
+
+    // mtefix20: keep the original bytes before the first edit of an existing
+    // app preferences plist, so Backups can put it back. New files have no
+    // original to save.
+    if (force && existed && originalData.length > 0) {
+        NSUInteger beforeCount = settings_backup_count(@"AppUI");
+        settings_backup_data_if_missing(originalData, plistPath, @"AppUI",
+                                        [bundleID stringByAppendingString:@".plist"]);
+        if (settings_backup_count(@"AppUI") > beforeCount) st->backedUp++;
+    }
+
+    NSData *outData = [NSPropertyListSerialization dataWithPropertyList:plist
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0
+                                                                  error:NULL];
+    if (!outData.length) { st->failed++; return; }
+
+    struct stat before = {0};
+    BOOL hadFile = existed && (stat(plistPath.UTF8String, &before) == 0);
+    if (!existed) {
+        [NSFileManager.defaultManager createDirectoryAtPath:prefsDir
+                                withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:NULL];
+    }
+    NSError *writeError = nil;
+    if (![outData writeToFile:plistPath options:NSDataWritingAtomic error:&writeError]) {
+        printf("[APPUI] write %s failed: %s\n", bundleID.UTF8String,
+               writeError ? writeError.description.UTF8String : "unknown");
+        st->failed++;
+        return;
+    }
+    if (hadFile) {
+        if (chown(plistPath.UTF8String, before.st_uid, before.st_gid) != 0) {
+            printf("[APPUI] chown restore %s errno=%d\n", bundleID.UTF8String, errno);
+        }
+        if (chmod(plistPath.UTF8String, before.st_mode & 07777) != 0) {
+            printf("[APPUI] chmod restore %s errno=%d\n", bundleID.UTF8String, errno);
+        }
+    } else {
+        if (chown(plistPath.UTF8String, getuid(), getgid()) != 0) {
+            printf("[APPUI] chown new %s errno=%d\n", bundleID.UTF8String, errno);
+        }
+        if (chmod(plistPath.UTF8String, 0600) != 0) {
+            printf("[APPUI] chmod new %s errno=%d\n", bundleID.UTF8String, errno);
+        }
+    }
+    printf("[APPUI] %s %s (AppleUserInterfaceIdiom %s)\n",
+           force ? "patched" : "restored", bundleID.UTF8String,
+           force ? "= 0" : "removed");
+    st->patched++;
+}
+
+// mtefix24: the container metadata plist is owned by _installd/root (0600), so
+// mobile cannot read it (mtefix23 skipped all 393 containers) — but
+// <UUID>/Library/Preferences/*.plist is owned by mobile:mobile. Scan that
+// directory directly for reverse-DNS app domains and edit them with the same
+// helper as the metadata path. Pure userland I/O; no root read, no launchd.
+static void settings_app_ui_scan_prefs_dir(NSString *container,
+                                           NSString *ownBundleID,
+                                           BOOL force,
+                                           settings_app_ui_stats_t *st)
+{
+    if (!container.length || !st) return;
+    NSString *prefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:prefsDir error:NULL];
+    if (names.count == 0) return;
+    uid_t me = getuid();
+    for (NSString *name in names) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"plist"]) continue;
+        if (settings_app_ui_is_system_pref_name(name)) continue;
+        NSString *stem = name.stringByDeletingPathExtension;
+        NSString *path = [prefsDir stringByAppendingPathComponent:name];
+        if (settings_app_ui_is_own_bundle(stem, ownBundleID)) {
+            settings_app_ui_edit_plist(path, stem, ownBundleID, force, st);
+            continue;
+        }
+        if (!settings_app_ui_bundle_stem_valid(stem)) continue;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+        if (![attrs[NSFileType] isEqual:NSFileTypeRegular]) continue;
+        struct stat sb = {0};
+        if (stat(path.UTF8String, &sb) != 0 || sb.st_uid != me) continue;
+        if (access(path.UTF8String, R_OK | (force ? W_OK : 0)) != 0) {
+            st->skipped++;
+            continue;
+        }
+        st->fallbackPlists++;
+        settings_app_ui_edit_plist(path, stem, ownBundleID, force, st);
+    }
+}
+
 static void settings_third_party_app_ui_async(BOOL force)
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4006,6 +4255,7 @@ static void settings_third_party_app_ui_async(BOOL force)
             // armed while we work (or when the user leaves right after).
             printf("[APPUI] editing preferences only — launchd (pid=1) is not hijacked\n");
             settings_app_ui_restore_launchd("3rd-party app UI (start)");
+            NSTimeInterval appUIStart = [NSDate timeIntervalSinceReferenceDate];
 
             NSString *ownBundleID = [NSBundle mainBundle].bundleIdentifier ?: @"";
             NSString *containersRoot = @"/private/var/mobile/Containers/Data/Application";
@@ -4017,9 +4267,9 @@ static void settings_third_party_app_ui_async(BOOL force)
             }
 
             static NSString * const kIdiomKey = @"AppleUserInterfaceIdiom";
-            NSUInteger patched = 0, already = 0, skipped = 0, failed = 0, backedUp = 0;
-            NSUInteger unreadableMeta = 0;
-            BOOL cleanedOwn = NO;
+            settings_app_ui_stats_t st = {0};
+            NSUInteger unreadableMeta = 0, metaContainers = 0;
+            NSUInteger fallbackContainers = 0, fallbackPrefs = 0;
 
             for (NSString *uuid in uuids) {
                 NSString *container = [containersRoot stringByAppendingPathComponent:uuid];
@@ -4027,168 +4277,61 @@ static void settings_third_party_app_ui_async(BOOL force)
                     @".com.apple.mobile_container_manager.metadata.plist"];
                 NSData *metaData = settings_app_ui_read_metadata(metaPath);
                 if (!metaData.length) {
-                    // mtefix23: unreadable by mobile -> skip (never read as root
-                    // through launchd; see settings_app_ui_read_metadata).
+                    // mtefix24: metadata is owned by _installd/root (0600), so
+                    // mobile can't read it. Never read it as root through
+                    // launchd; scan <UUID>/Library/Preferences/*.plist
+                    // directly instead (owned by mobile:mobile).
                     unreadableMeta++;
-                    if (unreadableMeta <= 5) {
-                        printf("[APPUI] skip container %s: metadata unreadable by mobile (launchd root read not used)\n",
-                               uuid.UTF8String);
+                    NSUInteger beforePatched = st.patched;
+                    NSUInteger beforeAlready = st.already;
+                    NSUInteger beforePlists = st.fallbackPlists;
+                    settings_app_ui_scan_prefs_dir(container, ownBundleID, force, &st);
+                    NSUInteger seen = st.fallbackPlists - beforePlists;
+                    if (seen > 0) {
+                        fallbackContainers++;
+                        fallbackPrefs += seen;
+                        if (fallbackContainers <= 6) {
+                            printf("[APPUI] container %s: metadata unreadable by mobile — preferences-direct scan (%lu plist(s), %lu patched, %lu already)\n",
+                                   uuid.UTF8String, (unsigned long)seen,
+                                   (unsigned long)(st.patched - beforePatched),
+                                   (unsigned long)(st.already - beforeAlready));
+                        }
+                    } else {
+                        st.skipped++;
+                        if (unreadableMeta <= 5) {
+                            printf("[APPUI] skip container %s: metadata unreadable and no app preferences found\n",
+                                   uuid.UTF8String);
+                        }
                     }
-                    skipped++;
                     continue;
                 }
+                metaContainers++;
                 id meta = [NSPropertyListSerialization propertyListWithData:metaData
                                                                     options:0
                                                                      format:NULL
                                                                       error:NULL];
-                if (![meta isKindOfClass:NSDictionary.class]) { skipped++; continue; }
+                if (![meta isKindOfClass:NSDictionary.class]) { st.skipped++; continue; }
                 id ident = ((NSDictionary *)meta)[@"MCMMetadataIdentifier"];
                 if (![ident isKindOfClass:NSString.class] || [(NSString *)ident length] == 0) {
-                    skipped++;
+                    st.skipped++;
                     continue;
                 }
                 NSString *bundleID = ident;
-                if (settings_app_ui_is_own_bundle(bundleID, ownBundleID)) {
-                    // mtefix22: never patch Cyanide itself. If a previous run
-                    // left AppleUserInterfaceIdiom in Cyanide's own prefs
-                    // plist, strip it (with a backup of the current bytes).
-                    NSString *ownPrefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
-                    NSString *ownPlistPath = [ownPrefsDir stringByAppendingPathComponent:
-                        [bundleID stringByAppendingString:@".plist"]];
-                    NSData *ownData = [NSData dataWithContentsOfFile:ownPlistPath];
-                    if (ownData.length) {
-                        id ownObj = [NSPropertyListSerialization propertyListWithData:ownData
-                                                                             options:NSPropertyListMutableContainersAndLeaves
-                                                                              format:NULL
-                                                                               error:NULL];
-                        if ([ownObj isKindOfClass:NSMutableDictionary.class] &&
-                            ((NSMutableDictionary *)ownObj)[kIdiomKey]) {
-                            NSMutableDictionary *ownDict = (NSMutableDictionary *)ownObj;
-                            [ownDict removeObjectForKey:kIdiomKey];
-                            settings_backup_data_if_missing(ownData, ownPlistPath, @"AppUI",
-                                                            [bundleID stringByAppendingString:@".plist"]);
-                            NSData *ownOut = [NSPropertyListSerialization dataWithPropertyList:ownDict
-                                                                                        format:NSPropertyListBinaryFormat_v1_0
-                                                                                       options:0
-                                                                                         error:NULL];
-                            struct stat ownBefore = {0};
-                            BOOL ownHadFile = (stat(ownPlistPath.UTF8String, &ownBefore) == 0);
-                            if (ownOut.length &&
-                                [ownOut writeToFile:ownPlistPath options:NSDataWritingAtomic error:NULL]) {
-                                if (ownHadFile) {
-                                    chown(ownPlistPath.UTF8String, ownBefore.st_uid, ownBefore.st_gid);
-                                    chmod(ownPlistPath.UTF8String, ownBefore.st_mode & 07777);
-                                }
-                                printf("[APPUI] removed AppleUserInterfaceIdiom from Cyanide's own preferences plist (%s)\n",
-                                       bundleID.UTF8String);
-                                cleanedOwn = YES;
-                            } else {
-                                printf("[APPUI] could not clean Cyanide's own preferences plist (%s)\n",
-                                       bundleID.UTF8String);
-                            }
-                        }
-                    }
-                    skipped++;
-                    continue;
-                }
-                if ([bundleID hasPrefix:@"com.apple."] ||
-                    [bundleID containsString:@"/"] ||
-                    [bundleID containsString:@".."]) {
-                    skipped++;
-                    continue;
-                }
-
                 NSString *prefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
                 NSString *plistPath = [prefsDir stringByAppendingPathComponent:
                     [bundleID stringByAppendingString:@".plist"]];
-                BOOL existed = [NSFileManager.defaultManager fileExistsAtPath:plistPath];
-                NSMutableDictionary *plist = nil;
-                NSData *originalData = nil;
-                if (existed) {
-                    NSData *data = [NSData dataWithContentsOfFile:plistPath];
-                    originalData = data;
-                    id obj = data.length
-                        ? [NSPropertyListSerialization propertyListWithData:data
-                                                                    options:NSPropertyListMutableContainersAndLeaves
-                                                                     format:NULL
-                                                                      error:NULL]
-                        : nil;
-                    if (![obj isKindOfClass:NSMutableDictionary.class]) {
-                        printf("[APPUI] skip %s: preferences unreadable or not a dictionary\n",
-                               bundleID.UTF8String);
-                        skipped++;
-                        continue;
-                    }
-                    plist = (NSMutableDictionary *)obj;
-                } else {
-                    if (!force) { skipped++; continue; }   // nothing to restore
-                    plist = [NSMutableDictionary dictionary];
-                }
-
-                id current = plist[kIdiomKey];
-                if (force) {
-                    if ([current isKindOfClass:NSNumber.class] &&
-                        [(NSNumber *)current intValue] == 0) {
-                        already++;
-                        continue;
-                    }
-                    plist[kIdiomKey] = @(0);
-                } else {
-                    if (!current) { skipped++; continue; }
-                    [plist removeObjectForKey:kIdiomKey];
-                }
-
-                // mtefix20: keep the original bytes before the first edit of
-                // an existing app preferences plist, so Backups can put it
-                // back. New files have no original to save.
-                if (force && existed && originalData.length > 0) {
-                    NSUInteger beforeCount = settings_backup_count(@"AppUI");
-                    settings_backup_data_if_missing(originalData, plistPath, @"AppUI",
-                                                    [bundleID stringByAppendingString:@".plist"]);
-                    if (settings_backup_count(@"AppUI") > beforeCount) backedUp++;
-                }
-
-                NSData *outData = [NSPropertyListSerialization dataWithPropertyList:plist
-                                                                             format:NSPropertyListBinaryFormat_v1_0
-                                                                            options:0
-                                                                              error:NULL];
-                if (!outData.length) { failed++; continue; }
-
-                struct stat before = {0};
-                BOOL hadFile = existed && (stat(plistPath.UTF8String, &before) == 0);
-                if (!existed) {
-                    [NSFileManager.defaultManager createDirectoryAtPath:prefsDir
-                                            withIntermediateDirectories:YES
-                                                             attributes:nil
-                                                                  error:NULL];
-                }
-                NSError *writeError = nil;
-                if (![outData writeToFile:plistPath options:NSDataWritingAtomic error:&writeError]) {
-                    printf("[APPUI] write %s failed: %s\n", bundleID.UTF8String,
-                           writeError ? writeError.description.UTF8String : "unknown");
-                    failed++;
-                    continue;
-                }
-                if (hadFile) {
-                    if (chown(plistPath.UTF8String, before.st_uid, before.st_gid) != 0) {
-                        printf("[APPUI] chown restore %s errno=%d\n", bundleID.UTF8String, errno);
-                    }
-                    if (chmod(plistPath.UTF8String, before.st_mode & 07777) != 0) {
-                        printf("[APPUI] chmod restore %s errno=%d\n", bundleID.UTF8String, errno);
-                    }
-                } else {
-                    if (chown(plistPath.UTF8String, getuid(), getgid()) != 0) {
-                        printf("[APPUI] chown new %s errno=%d\n", bundleID.UTF8String, errno);
-                    }
-                    if (chmod(plistPath.UTF8String, 0600) != 0) {
-                        printf("[APPUI] chmod new %s errno=%d\n", bundleID.UTF8String, errno);
-                    }
-                }
-                printf("[APPUI] %s %s (AppleUserInterfaceIdiom %s)\n",
-                       force ? "patched" : "restored", bundleID.UTF8String,
-                       force ? "= 0" : "removed");
-                patched++;
+                settings_app_ui_edit_plist(plistPath, bundleID, ownBundleID, force, &st);
             }
+
+            if (unreadableMeta > 0) {
+                printf("[APPUI] metadata readable on %lu container(s); preferences-direct scan covered %lu container(s) / %lu plist(s)\n",
+                       (unsigned long)metaContainers, (unsigned long)fallbackContainers,
+                       (unsigned long)fallbackPrefs);
+            }
+            printf("[APPUI] pass finished in %.2fs (patched=%lu already=%lu skipped=%lu failed=%lu)\n",
+                   [NSDate timeIntervalSinceReferenceDate] - appUIStart,
+                   (unsigned long)st.patched, (unsigned long)st.already,
+                   (unsigned long)st.skipped, (unsigned long)st.failed);
 
             // mtefix22: clear AppleUserInterfaceIdiom from Cyanide's own
             // defaults domain too (cfprefsd cache), so a leftover value can
@@ -4198,33 +4341,38 @@ static void settings_third_party_app_ui_async(BOOL force)
                 [ownDefaults removeObjectForKey:kIdiomKey];
                 [ownDefaults synchronize];
                 printf("[APPUI] removed AppleUserInterfaceIdiom from Cyanide's own defaults\n");
-                cleanedOwn = YES;
+                st.cleanedOwn = YES;
             }
-            if (cleanedOwn) {
+            if (st.cleanedOwn) {
                 log_user("[OK] Removed AppleUserInterfaceIdiom from Cyanide's own preferences (Cyanide stays in its normal layout).\n");
             }
 
             if (force) {
-                if (patched > 0) {
+                if (st.patched > 0) {
                     log_user("[OK] Patched %lu 3rd-party apps to iPhone UI (AppleUserInterfaceIdiom=0)\n",
-                             (unsigned long)patched);
-                    if (backedUp > 0) {
+                             (unsigned long)st.patched);
+                    if (st.backedUp > 0) {
                         log_user("[OK] Saved %lu original app preferences plist(s) to Documents/Backups/AppUI.\n",
-                                 (unsigned long)backedUp);
+                                 (unsigned long)st.backedUp);
                     }
                     log_user("[APPUI] Relaunch the patched apps (force-quit from the app switcher) to see iPhone UI. Already set: %lu, skipped: %lu, failed: %lu.\n",
-                             (unsigned long)already, (unsigned long)skipped, (unsigned long)failed);
+                             (unsigned long)st.already, (unsigned long)st.skipped,
+                             (unsigned long)st.failed);
+                } else if (st.already > 0 && st.failed == 0) {
+                    log_user("[OK] 3rd-Party App UI: all %lu app(s) already use iPhone UI (nothing to change; skipped: %lu).\n",
+                             (unsigned long)st.already, (unsigned long)st.skipped);
                 } else {
                     log_user("[WARN] 3rd-Party App UI: no apps were changed (already set: %lu, skipped: %lu, failed: %lu).\n",
-                             (unsigned long)already, (unsigned long)skipped, (unsigned long)failed);
+                             (unsigned long)st.already, (unsigned long)st.skipped,
+                             (unsigned long)st.failed);
                 }
             } else {
-                if (patched > 0) {
+                if (st.patched > 0) {
                     log_user("[OK] Restored default UI on %lu 3rd-party apps (removed AppleUserInterfaceIdiom)\n",
-                             (unsigned long)patched);
+                             (unsigned long)st.patched);
                 } else {
                     log_user("[WARN] 3rd-Party App UI: no apps needed restoring (skipped: %lu, failed: %lu).\n",
-                             (unsigned long)skipped, (unsigned long)failed);
+                             (unsigned long)st.skipped, (unsigned long)st.failed);
                 }
             }
         } @finally {
@@ -10701,6 +10849,271 @@ void settings_register_defaults(void)
     log_set_rc_filter(![defaults boolForKey:kSettingsVerboseLoggingEnabled]);
 }
 
+#pragma mark - mtefix24: post-boot settle gate, pre-flight readiness, run breadcrumb
+
+// The run-stage breadcrumb: written before every RUN stage (settings_progress)
+// and cleared in the run's @finally. A panic / kill mid-run skips the @finally,
+// so the next launch can tell which stage was interrupted.
+static NSString * const kSettingsRunStageKey = @"CyanideRunStage";
+static NSString * const kSettingsRunStageBootSessionKey = @"CyanideRunStageBootSession";
+static NSString * const kSettingsRunStageBootTimeKey = @"CyanideRunStageBootTime";
+
+static volatile int g_settings_run_boot_settle_skip = 0;
+static volatile int g_settings_run_boot_settle_waiting = 0;
+static NSString *g_settings_interrupted_run_notice = nil;
+
+static void settings_run_breadcrumb_write(NSUInteger step, NSUInteger total, const char *message)
+{
+    if (!message || !message[0]) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *stage = (step > 0 && total > 0)
+        ? [NSString stringWithFormat:@"RUN %lu/%lu %s", (unsigned long)step, (unsigned long)total, message]
+        : [NSString stringWithUTF8String:message];
+    if (stage.length == 0) return;
+    [d setObject:stage forKey:kSettingsRunStageKey];
+    NSString *session = settings_boot_session_uuid();
+    if (session.length) [d setObject:session forKey:kSettingsRunStageBootSessionKey];
+    [d setObject:@(settings_boot_time_seconds()) forKey:kSettingsRunStageBootTimeKey];
+    [d synchronize];
+}
+
+static void settings_run_breadcrumb_clear(void)
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:kSettingsRunStageKey] == nil) return;
+    [d removeObjectForKey:kSettingsRunStageKey];
+    [d removeObjectForKey:kSettingsRunStageBootSessionKey];
+    [d removeObjectForKey:kSettingsRunStageBootTimeKey];
+    [d synchronize];
+}
+
+// Called once at launch. An uncleared breadcrumb means the previous run never
+// reached its @finally (panic, crash or kill); a clean failure clears it.
+NSString * _Nullable settings_take_interrupted_run_notice(void)
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *stage = [d stringForKey:kSettingsRunStageKey];
+    if (stage.length == 0) {
+        g_settings_interrupted_run_notice = nil;
+        return nil;
+    }
+    NSString *storedSession = [d stringForKey:kSettingsRunStageBootSessionKey];
+    NSString *currentSession = settings_boot_session_uuid();
+    uint64_t storedBoot = [[d objectForKey:kSettingsRunStageBootTimeKey] unsignedLongLongValue];
+    uint64_t currentBoot = settings_boot_time_seconds();
+    BOOL sameBoot = YES;
+    if (storedSession.length && currentSession.length) {
+        sameBoot = [storedSession isEqualToString:currentSession];
+    } else if (storedBoot && currentBoot) {
+        long long delta = (long long)storedBoot - (long long)currentBoot;
+        sameBoot = (delta > -120 && delta < 120);
+    }
+    settings_run_breadcrumb_clear();
+    NSString *notice = [NSString stringWithFormat:
+        @"Previous run was interrupted at %@%@ — wait 40 s after boot before applying, or disable the tweak that was running.",
+        stage, sameBoot ? @"" : @" (before this boot)"];
+    g_settings_interrupted_run_notice = notice;
+    return notice;
+}
+
+void settings_clear_interrupted_run_notice(void)
+{
+    g_settings_interrupted_run_notice = nil;
+}
+
+static uint64_t settings_preflight_uptime_seconds(void)
+{
+    // CLOCK_MONOTONIC_RAW counts from boot and is immune to wall-clock steps
+    // (kern.boottime moves when iOS corrects the clock).
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    return ns / 1000000000ULL;
+}
+
+static pid_t settings_preflight_springboard_pid(void)
+{
+    static pid_t cached = 0;
+    static NSTimeInterval cachedAt = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (cached > 0 && (now - cachedAt) < 2.0) return cached;
+    pid_t pid = settings_userspace_pid_named("SpringBoard");
+    if (pid > 0) { cached = pid; cachedAt = now; }
+    return pid;
+}
+
+static int settings_preflight_process_age_seconds(pid_t pid)
+{
+    if (pid <= 0) return -1;
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t len = sizeof(kp);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0) return -1;
+    struct timeval start = kp.kp_proc.p_starttime;
+    if (start.tv_sec <= 0) return -1;
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    long long age = (long long)now.tv_sec - (long long)start.tv_sec;
+    if (age < 0) age = 0;
+    if (age > 86400) return -1;
+    return (int)age;
+}
+
+#define kSettingsBootSettleUptimeSeconds   40ULL
+#define kSettingsBootSettleSpringBoardAge  15
+#define kSettingsLowMemoryFloorMB          1024ULL
+
+typedef struct {
+    uint64_t uptime;
+    int springboardAge;
+    long thermalState;
+    BOOL lowPowerMode;
+    uint64_t availableMB;
+    BOOL bootSettling;
+    uint64_t settleRemaining;
+    BOOL warm;
+    BOOL lowMemory;
+} settings_preflight_t;
+
+static settings_preflight_t settings_preflight_snapshot(void)
+{
+    settings_preflight_t pf;
+    memset(&pf, 0, sizeof(pf));
+    pf.uptime = settings_preflight_uptime_seconds();
+    pf.springboardAge = settings_preflight_process_age_seconds(settings_preflight_springboard_pid());
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    pf.thermalState = (long)pi.thermalState;
+    pf.lowPowerMode = pi.isLowPowerModeEnabled ? YES : NO;
+    pf.availableMB = (uint64_t)(os_proc_available_memory() >> 20);
+    pf.warm = (pi.thermalState >= NSProcessInfoThermalStateSerious);
+    pf.lowMemory = (pf.availableMB > 0 && pf.availableMB < kSettingsLowMemoryFloorMB);
+    uint64_t remainUp = (pf.uptime > 0 && pf.uptime < kSettingsBootSettleUptimeSeconds)
+        ? (kSettingsBootSettleUptimeSeconds - pf.uptime) : 0;
+    uint64_t remainSb = (pf.springboardAge >= 0 && pf.springboardAge < kSettingsBootSettleSpringBoardAge)
+        ? (uint64_t)(kSettingsBootSettleSpringBoardAge - pf.springboardAge) : 0;
+    pf.settleRemaining = remainUp > remainSb ? remainUp : remainSb;
+    pf.bootSettling = (pf.settleRemaining > 0);
+    return pf;
+}
+
+// The Quick Actions Session row's one-line readiness summary.
+static NSString *settings_preflight_session_detail(BOOL active, BOOL rebootNeeded)
+{
+    settings_preflight_t pf = settings_preflight_snapshot();
+    if (active) {
+        if (pf.bootSettling) {
+            return [NSString stringWithFormat:@"Active — boot settling (%llus)",
+                    (unsigned long long)pf.settleRemaining];
+        }
+        if (pf.warm) return @"Active — device warm";
+        return @"Active — Instant Apply ready";
+    }
+    if (rebootNeeded) return @"Detached — reboot to re-arm";
+    if (pf.bootSettling) {
+        return [NSString stringWithFormat:@"Waiting — boot settling (%llus)",
+                (unsigned long long)pf.settleRemaining];
+    }
+    if (g_settings_interrupted_run_notice.length) {
+        return @"Last run interrupted — see log";
+    }
+    if (pf.lowMemory) {
+        return [NSString stringWithFormat:@"Ready — low memory (%llu MB free)",
+                (unsigned long long)pf.availableMB];
+    }
+    if (pf.warm) return @"Ready — device warm";
+    if (g_springboard_rc_ready) return @"Active";
+    return @"Idle — ready to arm";
+}
+
+// mtefix24: adaptive ANE operation settle. 2 ms on a settled, cool system
+// (fast); 5 ms while the device is still settling after boot, in Low Power
+// Mode or when warm, where AppleH16ANEInterface's async completion thread
+// needs more margin before the next load/unload.
+static void settings_run_apply_ane_settle_policy(const settings_preflight_t *pf)
+{
+    if (!pf) return;
+    uint32_t settleUS = (pf->bootSettling || pf->warm || pf->lowPowerMode) ? 5000 : 2000;
+    krw_transport_set_ane_settle_us(settleUS);
+    printf("[PREFLIGHT] ANE op settle=%u us (bootSettling=%d warm=%d lowPower=%d)\n",
+           settleUS, pf->bootSettling ? 1 : 0, pf->warm ? 1 : 0, pf->lowPowerMode ? 1 : 0);
+}
+
+void settings_run_boot_settle_override(void)
+{
+    __sync_lock_test_and_set(&g_settings_run_boot_settle_skip, 1);
+}
+
+BOOL settings_run_boot_settle_waiting(void)
+{
+    return g_settings_run_boot_settle_waiting != 0;
+}
+
+// mtefix24: wait out the post-boot window before RUN 1/3's chain. Only called
+// when a fresh chain run is actually needed (a live / recoverable KRW session
+// is reused immediately). Interruptible from the progress screen's "Run Now".
+static void settings_run_boot_settle_gate(void)
+{
+    settings_preflight_t pf = settings_preflight_snapshot();
+    log_user("[PREFLIGHT] uptime=%llus springboard_age=%ds thermal=%ld lowPower=%d memory=%lluMB\n",
+             (unsigned long long)pf.uptime, pf.springboardAge, pf.thermalState,
+             pf.lowPowerMode ? 1 : 0, (unsigned long long)pf.availableMB);
+    if (pf.warm) {
+        log_user("[PREFLIGHT] Device is warm (thermal state %ld) — ANE timing may be throttled; consider letting it cool.\n",
+                 pf.thermalState);
+    } else if (pf.lowPowerMode) {
+        log_user("[PREFLIGHT] Low Power Mode is on — ANE timing may be throttled.\n");
+    }
+    if (pf.lowMemory) {
+        log_user("[PREFLIGHT] Low memory headroom (%llu MB free) — close heavy background apps for a clean KASLR groom.\n",
+                 (unsigned long long)pf.availableMB);
+    }
+    if (!pf.bootSettling) {
+        log_user("[PREFLIGHT] System settled — starting RUN 1/3.\n");
+        return;
+    }
+    if (__sync_lock_test_and_set(&g_settings_run_boot_settle_skip, 0)) {
+        log_user("[PREFLIGHT] Boot settle skipped by user — starting RUN 1/3 now.\n");
+        return;
+    }
+    g_settings_run_boot_settle_waiting = 1;
+    log_user("[PREFLIGHT] Post-boot settle: waiting up to %llus for iOS services (uptime %llus, SpringBoard %ds old) — tap Run Now to override.\n",
+             (unsigned long long)pf.settleRemaining, (unsigned long long)pf.uptime, pf.springboardAge);
+    uint64_t remaining = pf.settleRemaining;
+    uint64_t lastLogged = UINT64_MAX;
+    BOOL skipped = NO;
+    // Bounded: at most ~90 s even if the uptime/SpringBoard-age reading were
+    // ever stuck (a stuck reading must never hold the run slot forever).
+    for (int tick = 0; remaining > 0 && !skipped && tick < 90; tick++) {
+        if (__sync_lock_test_and_set(&g_settings_run_boot_settle_skip, 0)) { skipped = YES; break; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            settings_post_apply_status([NSString stringWithFormat:
+                @"Waiting %llus for post-boot services to settle… (Run Now to skip)",
+                (unsigned long long)remaining]);
+        });
+        if (remaining != lastLogged && (remaining % 5 == 0 || remaining <= 3)) {
+            lastLogged = remaining;
+            log_user("      Post-boot settle: %llus remaining…\n", (unsigned long long)remaining);
+        }
+        for (int slice = 0; slice < 10; slice++) {
+            if (__sync_lock_test_and_set(&g_settings_run_boot_settle_skip, 0)) { skipped = YES; break; }
+            usleep(100 * 1000);
+        }
+        if (skipped) break;
+        settings_preflight_t now = settings_preflight_snapshot();
+        remaining = now.bootSettling ? now.settleRemaining : 0;
+    }
+    g_settings_run_boot_settle_waiting = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        settings_post_apply_status(nil);
+    });
+    if (skipped) {
+        log_user("[PREFLIGHT] Boot settle skipped by user (Run Now) — starting RUN 1/3.\n");
+    } else {
+        settings_preflight_t done = settings_preflight_snapshot();
+        log_user("[PREFLIGHT] System settled (uptime=%llus, SpringBoard=%ds) — starting RUN 1/3.\n",
+                 (unsigned long long)done.uptime, done.springboardAge);
+    }
+}
+
 // freshRequest: a new request (a user action or a queued follow-up), as opposed
 // to an auto-retry of the same run, which keeps its attempt count.
 static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *requestedKeys, BOOL freshRequest)
@@ -10768,6 +11181,13 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             settings_wait_live_loops_stopped_for_switch("Apply Tweaks");
         }
         log_session_begin();
+        // mtefix24: a run is starting — the interrupted-run notice (if any)
+        // has been seen; the new run's stages rewrite the breadcrumb.
+        settings_clear_interrupted_run_notice();
+        {
+            settings_preflight_t pf0 = settings_preflight_snapshot();
+            settings_run_apply_ane_settle_policy(&pf0);
+        }
         BOOL runSucceeded = NO;
         BOOL runHadBlockingFailure = NO;
         NSString *runCompletionMessage = @"Run failed. Check the log for details.";
@@ -10947,6 +11367,11 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             }
 
             if (needsKernelPrimitiveStage) {
+                // mtefix24: only gate a fresh chain run — a live or recoverable
+                // KRW session is reused immediately, with no post-boot wait.
+                if (!settings_krw_available_without_exploit()) {
+                    settings_run_boot_settle_gate();
+                }
                 settings_progress(&step, total, "Racing kernel allocator for r/w primitives");
                 if (!settings_ensure_kexploit()) {
                     log_user("[RUN] Failed: kernel primitives were not acquired. Please try running chain again.\n");
@@ -11944,6 +12369,24 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             } else {
                 log_user("[DONE] All requested changes finished — active until respring.\n");
             }
+            // mtefix24: one-line post-apply confirmation. Every tweak's apply
+            // step above already reads back its own writes (icon counts, ivar
+            // readbacks, plist verification) and records a warning when it did
+            // not stick; this summarizes the run from those results so a
+            // silently-unapplied tweak is visible right away.
+            if (enabledTweaks.count > 0) {
+                NSUInteger warned = runWarnings.count;
+                NSUInteger okCount = enabledTweaks.count > warned ? enabledTweaks.count - warned : 0;
+                if (warned == 0) {
+                    log_user("[VERIFY] %lu/%lu requested stage(s) confirmed applied: %s\n",
+                             (unsigned long)okCount, (unsigned long)enabledTweaks.count,
+                             [enabledTweaks componentsJoinedByString:@", "].UTF8String);
+                } else {
+                    log_user("[VERIFY] %lu/%lu requested stage(s) confirmed applied; not applied: %s (retry Apply or check the log above)\n",
+                             (unsigned long)okCount, (unsigned long)enabledTweaks.count,
+                             [runWarnings componentsJoinedByString:@", "].UTF8String);
+                }
+            }
             // Synchronous park + verify at session end. The idle parker and
             // the background hook are eventually-consistent; the post-success
             // panics fire while the device sits idle minutes after this line.
@@ -11960,6 +12403,10 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             }
         } @finally {
             settings_stage_close();
+            // mtefix24: the run reached its finally — clean exit (or a clean
+            // failure) clears the stage breadcrumb. Only a panic / kill leaves
+            // it behind for the next launch's interrupted-run notice.
+            settings_run_breadcrumb_clear();
             settings_log_perf_delta("Whole run", runStartNs, &runPerf0);
             // Flush, but keep the file open so post-[DONE] background output
             // (idle parking, live-tweak loops) still lands in the shareable log.
@@ -20093,19 +20540,23 @@ void cyanide_present_contact(UIViewController *host)
             BOOL active = duoSupported && TerminusDuoGeneralSessionActive() &&
                           g_springboard_rc_ready;
             BOOL rebootNeeded = duoSupported && TerminusDuoCleanupRequiresReboot();
-            NSString *detail = nil;
+            // mtefix24: readiness summary (post-boot settle window, thermal,
+            // memory headroom, interrupted-run notice) from the pre-flight
+            // snapshot, with the session state as before.
+            NSString *detail = settings_preflight_session_detail(active, rebootNeeded);
             UIColor *color = UIColor.tertiaryLabelColor;
-            if (active) {
-                detail = @"Active — Instant Apply ready";
+            if ([detail containsString:@"boot settling"]) {
+                color = UIColor.systemOrangeColor;
+            } else if (active) {
                 color = UIColor.systemGreenColor;
             } else if (rebootNeeded) {
-                detail = @"Detached — reboot to re-arm";
+                color = UIColor.systemYellowColor;
+            } else if ([detail hasPrefix:@"Last run interrupted"] ||
+                       [detail hasPrefix:@"Ready — low memory"] ||
+                       [detail hasPrefix:@"Ready — device warm"]) {
                 color = UIColor.systemYellowColor;
             } else if (g_springboard_rc_ready) {
-                detail = @"Active";
                 color = UIColor.systemGreenColor;
-            } else {
-                detail = @"Idle — ready to arm";
             }
             cell.textLabel.text = @"Session";
             cell.textLabel.font = [UIFont systemFontOfSize:17.0];

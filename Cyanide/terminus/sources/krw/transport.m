@@ -44,7 +44,23 @@ static const NSTimeInterval KRWLoadRetryDrainTimeout = 5.0;
 // the Duo session bring-up performs one load per bulk-read window retarget,
 // and this sleep runs after every load and every unload, so 25 ms here
 // alone added ~40 s across the bring-up.
-static const useconds_t KRWANEOpSettleUS = 2 * 1000;
+static useconds_t gKRWANEOpSettleUS = 2 * 1000;
+
+// mtefix24: adaptive ANE operation settle. The default stays 2 ms on a
+// settled, cool system (fast). The app raises it to 5 ms while the device is
+// still settling after boot, in Low Power Mode or when warm, where the H18
+// driver's async completion thread needs more margin before the next
+// load/unload. Values outside [1 ms, 25 ms] are ignored.
+void krw_transport_set_ane_settle_us(uint32_t settleUS)
+{
+    if (settleUS < 1000 || settleUS > 25000) return;
+    gKRWANEOpSettleUS = (useconds_t)settleUS;
+}
+
+uint32_t krw_transport_ane_settle_us(void)
+{
+    return (uint32_t)gKRWANEOpSettleUS;
+}
 static const NSTimeInterval KRWLoadAdmissionTimeout = 30.0;
 static const NSTimeInterval KRWCloneLoadTimeout = 60.0;
 static BOOL gKRWLoadJournalBuffered = NO;
@@ -719,7 +735,7 @@ static BOOL KRWDirectLoadClonedModel(
                     _qos, &unloadError);
                 handleAfter = ((uint64_t (*)(id, SEL))objc_msgSend)(
                     ticket.model, _handleSelector);
-                usleep(KRWANEOpSettleUS);
+                usleep(gKRWANEOpSettleUS);
             } @finally {
                 [_aneOpLock unlock];
             }
@@ -1281,7 +1297,7 @@ static BOOL KRWDirectLoadClonedModel(
                                             NSError **))objc_msgSend)(
                             _client, _loadSelector, model, options, _qos,
                             &loadError);
-                        usleep(KRWANEOpSettleUS);
+                        usleep(gKRWANEOpSettleUS);
                     } @finally {
                         [_aneOpLock unlock];
                     }

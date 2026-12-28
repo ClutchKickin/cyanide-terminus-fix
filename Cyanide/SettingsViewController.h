@@ -265,6 +265,16 @@ NSDictionary *settings_latest_changelog_entry(void);
 
 void settings_run_actions(void);
 void settings_run_pending_actions(void);
+// mtefix24: post-boot settle gate. While a run is waiting out the post-boot
+// window (uptime < 40 s or SpringBoard < 15 s old) the progress screen's
+// footer button becomes "Run Now" and calls settings_run_boot_settle_override().
+BOOL settings_run_boot_settle_waiting(void);
+void settings_run_boot_settle_override(void);
+// mtefix24: call once at launch. Returns a one-line notice (and clears the
+// breadcrumb) when the previous run was interrupted mid-stage by a panic,
+// crash or kill; nil when the last run finished cleanly.
+NSString * _Nullable settings_take_interrupted_run_notice(void);
+void settings_clear_interrupted_run_notice(void);
 // A pending-only run limited to these enabling keys: other enabled tweaks
 // are left alone even when they aren't marked applied in this session.
 void settings_run_pending_actions_for_keys(NSSet<NSString *> *keys);

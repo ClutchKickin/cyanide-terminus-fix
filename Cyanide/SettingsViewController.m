@@ -3727,6 +3727,15 @@ static void settings_safe_detach_duo_session_async(void)
 //    reverse-DNS app domains (>= 2 dots, never com.apple.* / group.* /
 //    GlobalPreferences / MobileMeAccounts / widget-configuration, never
 //    Cyanide itself) and edits them with the same helper as the metadata path.
+//  - mtefix25: Patching is limited to SIDELOADED third-party apps whose bundle
+//    Info.plist is readable by mobile (scanned under
+//    /private/var/containers/Bundle/Application/<UUID>/*.app: CFBundleIdentifier
+//    must match the prefs stem, and the bundle must not carry App Store /
+//    TestFlight FairPlay data — SC_Info, iTunesMetadata.plist, _MASReceipt —
+//    and must show a sideload marker: embedded.mobileprovision or an ad-hoc
+//    _CodeSignature). App Store apps are left alone. Restore (force == NO) is
+//    deliberately NOT limited: it removes the key from every app that has it,
+//    including App Store apps patched by earlier builds.
 //  - Only /var/mobile/Containers/Data/Application containers whose metadata
 //    identifier is a non-Apple bundle: com.apple.* and Cyanide itself are
 //    skipped, as is any container whose metadata or preferences plist cannot
@@ -4007,6 +4016,8 @@ typedef struct {
     NSUInteger backedUp;
     NSUInteger unreadablePrefs;
     NSUInteger fallbackPlists;
+    NSUInteger prefsSeen;       // mtefix25: app-domain prefs plists found (any)
+    NSUInteger notSideloaded;   // mtefix25: App Store apps / no readable Info.plist
     BOOL cleanedOwn;
 } settings_app_ui_stats_t;
 
@@ -4194,6 +4205,92 @@ static void settings_app_ui_edit_plist(NSString *plistPath,
     st->patched++;
 }
 
+// mtefix25: only sideloaded third-party apps whose bundle Info.plist is
+// readable by mobile are eligible for the AppleUserInterfaceIdiom patch.
+// Built by scanning /private/var/containers/Bundle/Application/<UUID>/*.app
+// (pure userland read; App Store / TestFlight bundles are recognised by their
+// FairPlay data — SC_Info dir, iTunesMetadata.plist, _MASReceipt — and left
+// alone). Returns bundleID -> { path, profile, codesig } for eligible apps.
+static BOOL settings_app_ui_path_is_dir(NSString *path)
+{
+    if (![path isKindOfClass:NSString.class] || path.length == 0) return NO;
+    BOOL isDir = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDir] && isDir;
+}
+
+static NSDictionary<NSString *, NSDictionary *> *settings_app_ui_sideloaded_bundles(NSString *ownBundleID,
+                                                                                   NSUInteger *outThirdParty,
+                                                                                   NSUInteger *outStore,
+                                                                                   NSUInteger *outInfoUnreadable,
+                                                                                   BOOL *outListFailed)
+{
+    if (outThirdParty) *outThirdParty = 0;
+    if (outStore) *outStore = 0;
+    if (outInfoUnreadable) *outInfoUnreadable = 0;
+    if (outListFailed) *outListFailed = NO;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *eligible = [NSMutableDictionary dictionary];
+    NSString *root = @"/private/var/containers/Bundle/Application";
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:root error:NULL];
+    if (!uuids) {
+        if (outListFailed) *outListFailed = YES;
+        return eligible;
+    }
+    for (NSString *uuid in uuids) {
+        NSString *container = [root stringByAppendingPathComponent:uuid];
+        for (NSString *item in [fm contentsOfDirectoryAtPath:container error:NULL]) {
+            if (![item.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+            NSString *appPath = [container stringByAppendingPathComponent:item];
+            if (!settings_app_ui_path_is_dir(appPath)) continue;
+
+            // The bundle's own Info.plist must be readable by us (accessible)
+            // and parse as a dictionary with a bundle id and executable.
+            NSString *infoPath = [appPath stringByAppendingPathComponent:@"Info.plist"];
+            struct stat isb = {0};
+            if (stat(infoPath.UTF8String, &isb) != 0 || !S_ISREG(isb.st_mode) ||
+                access(infoPath.UTF8String, R_OK) != 0) {
+                if (outInfoUnreadable) (*outInfoUnreadable)++;
+                continue;
+            }
+            NSData *infoData = [NSData dataWithContentsOfFile:infoPath];
+            id infoObj = infoData.length
+                ? [NSPropertyListSerialization propertyListWithData:infoData options:0 format:NULL error:NULL]
+                : nil;
+            if (![infoObj isKindOfClass:NSDictionary.class]) {
+                if (outInfoUnreadable) (*outInfoUnreadable)++;
+                continue;
+            }
+            NSDictionary *info = (NSDictionary *)infoObj;
+            NSString *bid = [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? info[@"CFBundleIdentifier"] : nil;
+            NSString *exe = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? info[@"CFBundleExecutable"] : nil;
+            if (!bid.length || !exe.length) continue;
+            if ([bid hasPrefix:@"com.apple."] || [bid hasPrefix:@"group."]) continue;
+            if (ownBundleID.length && [bid isEqualToString:ownBundleID]) continue;
+            if (outThirdParty) (*outThirdParty)++;
+
+            // App Store / TestFlight installs carry FairPlay data: leave alone.
+            BOOL store = settings_app_ui_path_is_dir([appPath stringByAppendingPathComponent:@"SC_Info"]) ||
+                         settings_app_ui_path_is_dir([appPath stringByAppendingPathComponent:@"_MASReceipt"]) ||
+                         [fm fileExistsAtPath:[appPath stringByAppendingPathComponent:@"iTunesMetadata.plist"]];
+            if (store) {
+                if (outStore) (*outStore)++;
+                continue;
+            }
+            // Sideloaded: an embedded provisioning profile (AltStore, Sideloadly,
+            // Xcode) and/or an ad-hoc signature (TrollStore, ldid). A bundle with
+            // neither marker is not a complete signed app — skip it too.
+            BOOL hasProfile = [fm fileExistsAtPath:[appPath stringByAppendingPathComponent:@"embedded.mobileprovision"]];
+            BOOL hasCodesig = [fm fileExistsAtPath:[appPath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"]];
+            if (!hasProfile && !hasCodesig) continue;
+            eligible[bid] = @{ @"path": appPath,
+                               @"profile": @(hasProfile),
+                               @"codesig": @(hasCodesig) };
+        }
+    }
+    return eligible;
+}
+
 // mtefix24: the container metadata plist is owned by _installd/root (0600), so
 // mobile cannot read it (mtefix23 skipped all 393 containers) — but
 // <UUID>/Library/Preferences/*.plist is owned by mobile:mobile. Scan that
@@ -4202,6 +4299,7 @@ static void settings_app_ui_edit_plist(NSString *plistPath,
 static void settings_app_ui_scan_prefs_dir(NSString *container,
                                            NSString *ownBundleID,
                                            BOOL force,
+                                           NSDictionary<NSString *, NSDictionary *> *sideloaded,
                                            settings_app_ui_stats_t *st)
 {
     if (!container.length || !st) return;
@@ -4220,6 +4318,20 @@ static void settings_app_ui_scan_prefs_dir(NSString *container,
             continue;
         }
         if (!settings_app_ui_bundle_stem_valid(stem)) continue;
+        st->prefsSeen++;
+        // mtefix25: patching (force == YES) is limited to sideloaded third-party
+        // apps whose bundle Info.plist is readable. Restore (force == NO) still
+        // cleans up every app that carries the key, including App Store apps
+        // patched by earlier builds.
+        if (force && sideloaded[stem] == nil) {
+            st->notSideloaded++;
+            st->skipped++;
+            if (st->notSideloaded <= 5) {
+                printf("[APPUI] skip %s: not a sideloaded app with a readable Info.plist\n",
+                       stem.UTF8String);
+            }
+            continue;
+        }
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
         if (![attrs[NSFileType] isEqual:NSFileTypeRegular]) continue;
         struct stat sb = {0};
@@ -4258,6 +4370,32 @@ static void settings_third_party_app_ui_async(BOOL force)
             NSTimeInterval appUIStart = [NSDate timeIntervalSinceReferenceDate];
 
             NSString *ownBundleID = [NSBundle mainBundle].bundleIdentifier ?: @"";
+
+            // mtefix25: build the eligibility map first — sideloaded third-party
+            // apps only, and only when their bundle Info.plist is readable.
+            NSUInteger bundleTotal = 0, bundleStore = 0, bundleInfoUnreadable = 0;
+            BOOL bundleListFailed = NO;
+            NSDictionary<NSString *, NSDictionary *> *sideloaded =
+                settings_app_ui_sideloaded_bundles(ownBundleID, &bundleTotal, &bundleStore,
+                                                   &bundleInfoUnreadable, &bundleListFailed);
+            if (bundleListFailed) {
+                printf("[APPUI] bundle scan: could not list /private/var/containers/Bundle/Application\n");
+            } else {
+                printf("[APPUI] bundle scan: %lu third-party app(s) with readable Info.plist — %lu sideloaded (eligible), %lu App Store (left alone), %lu Info.plist unreadable\n",
+                       (unsigned long)bundleTotal, (unsigned long)sideloaded.count,
+                       (unsigned long)bundleStore, (unsigned long)bundleInfoUnreadable);
+                if (force) {
+                    NSUInteger shown = 0;
+                    for (NSString *bid in sideloaded) {
+                        if (shown++ >= 8) break;
+                        NSDictionary *b = sideloaded[bid];
+                        printf("[APPUI] eligible %s (%s%s)\n", bid.UTF8String,
+                               [b[@"profile"] boolValue] ? "profile" : "ad-hoc",
+                               [b[@"codesig"] boolValue] ? "+codesig" : "");
+                    }
+                }
+            }
+
             NSString *containersRoot = @"/private/var/mobile/Containers/Data/Application";
             NSArray<NSString *> *uuids = [NSFileManager.defaultManager
                 contentsOfDirectoryAtPath:containersRoot error:nil];
@@ -4284,9 +4422,9 @@ static void settings_third_party_app_ui_async(BOOL force)
                     unreadableMeta++;
                     NSUInteger beforePatched = st.patched;
                     NSUInteger beforeAlready = st.already;
-                    NSUInteger beforePlists = st.fallbackPlists;
-                    settings_app_ui_scan_prefs_dir(container, ownBundleID, force, &st);
-                    NSUInteger seen = st.fallbackPlists - beforePlists;
+                    NSUInteger beforePlists = st.prefsSeen;
+                    settings_app_ui_scan_prefs_dir(container, ownBundleID, force, sideloaded, &st);
+                    NSUInteger seen = st.prefsSeen - beforePlists;
                     if (seen > 0) {
                         fallbackContainers++;
                         fallbackPrefs += seen;
@@ -4320,6 +4458,15 @@ static void settings_third_party_app_ui_async(BOOL force)
                 NSString *prefsDir = [container stringByAppendingPathComponent:@"Library/Preferences"];
                 NSString *plistPath = [prefsDir stringByAppendingPathComponent:
                     [bundleID stringByAppendingString:@".plist"]];
+                if (force && sideloaded[bundleID] == nil) {
+                    st.notSideloaded++;
+                    st.skipped++;
+                    if (st.notSideloaded <= 5) {
+                        printf("[APPUI] skip %s: not a sideloaded app with a readable Info.plist\n",
+                               bundleID.UTF8String);
+                    }
+                    continue;
+                }
                 settings_app_ui_edit_plist(plistPath, bundleID, ownBundleID, force, &st);
             }
 
@@ -4328,10 +4475,11 @@ static void settings_third_party_app_ui_async(BOOL force)
                        (unsigned long)metaContainers, (unsigned long)fallbackContainers,
                        (unsigned long)fallbackPrefs);
             }
-            printf("[APPUI] pass finished in %.2fs (patched=%lu already=%lu skipped=%lu failed=%lu)\n",
+            printf("[APPUI] pass finished in %.2fs (patched=%lu already=%lu skipped=%lu failed=%lu notSideloaded=%lu)\n",
                    [NSDate timeIntervalSinceReferenceDate] - appUIStart,
                    (unsigned long)st.patched, (unsigned long)st.already,
-                   (unsigned long)st.skipped, (unsigned long)st.failed);
+                   (unsigned long)st.skipped, (unsigned long)st.failed,
+                   (unsigned long)st.notSideloaded);
 
             // mtefix22: clear AppleUserInterfaceIdiom from Cyanide's own
             // defaults domain too (cfprefsd cache), so a leftover value can
@@ -4349,22 +4497,22 @@ static void settings_third_party_app_ui_async(BOOL force)
 
             if (force) {
                 if (st.patched > 0) {
-                    log_user("[OK] Patched %lu 3rd-party apps to iPhone UI (AppleUserInterfaceIdiom=0)\n",
+                    log_user("[OK] Patched %lu sideloaded 3rd-party app(s) (AppleUserInterfaceIdiom=0)\n",
                              (unsigned long)st.patched);
                     if (st.backedUp > 0) {
                         log_user("[OK] Saved %lu original app preferences plist(s) to Documents/Backups/AppUI.\n",
                                  (unsigned long)st.backedUp);
                     }
-                    log_user("[APPUI] Relaunch the patched apps (force-quit from the app switcher) to see iPhone UI. Already set: %lu, skipped: %lu, failed: %lu.\n",
-                             (unsigned long)st.already, (unsigned long)st.skipped,
-                             (unsigned long)st.failed);
+                    log_user("[APPUI] Relaunch the patched apps to pick up the change. Already set: %lu, not sideloaded: %lu, skipped: %lu, failed: %lu.\n",
+                             (unsigned long)st.already, (unsigned long)st.notSideloaded,
+                             (unsigned long)st.skipped, (unsigned long)st.failed);
                 } else if (st.already > 0 && st.failed == 0) {
-                    log_user("[OK] 3rd-Party App UI: all %lu app(s) already use iPhone UI (nothing to change; skipped: %lu).\n",
+                    log_user("[OK] 3rd-Party App UI: all %lu eligible app(s) already have AppleUserInterfaceIdiom set (nothing to change; skipped: %lu).\n",
                              (unsigned long)st.already, (unsigned long)st.skipped);
                 } else {
-                    log_user("[WARN] 3rd-Party App UI: no apps were changed (already set: %lu, skipped: %lu, failed: %lu).\n",
-                             (unsigned long)st.already, (unsigned long)st.skipped,
-                             (unsigned long)st.failed);
+                    log_user("[WARN] 3rd-Party App UI: no apps were changed (already set: %lu, not sideloaded: %lu, skipped: %lu, failed: %lu).\n",
+                             (unsigned long)st.already, (unsigned long)st.notSideloaded,
+                             (unsigned long)st.skipped, (unsigned long)st.failed);
                 }
             } else {
                 if (st.patched > 0) {
@@ -20637,7 +20785,7 @@ void cyanide_present_contact(UIViewController *host)
             symbol = @"rectangle.portrait.on.rectangle.portrait.fill";
             color  = UIColor.systemTealColor;
             cell.textLabel.text = @"3rd-Party App UI";
-            cell.detailTextLabel.text = @"Force iPhone UI (AppleUserInterfaceIdiom=0)";
+            cell.detailTextLabel.text = @"Sideloaded apps only (AppleUserInterfaceIdiom=0)";
         } else if (indexPath.row == 7) {
             // mtefix20: named tweak combos (NSUserDefaults snapshots).
             rowEnabled = supported;
@@ -22508,7 +22656,7 @@ void cyanide_present_contact(UIViewController *host)
         } else if (indexPath.row == 6) {
             UIAlertController *ac = [UIAlertController
                 alertControllerWithTitle:@"3rd-Party App UI (iPadOS Mode)"
-                                 message:@"Writes AppleUserInterfaceIdiom=0 into every third-party app's preferences plist so apps ask for the iPhone interface instead of the iPad one. Apple apps and Cyanide are skipped and existing preferences are kept. Relaunch the apps afterwards; Restore removes the key again. With the iPad interface off this has no visible effect."
+                                 message:@"Writes AppleUserInterfaceIdiom=0 only into sideloaded third-party apps whose bundle Info.plist is readable by mobile. App Store apps, Apple apps and Cyanide are skipped and existing preferences are kept. Restore removes the key from every app that has it (including App Store apps patched by earlier builds). Note: iOS 27 UIKit ignores this legacy key, so apps still follow the device idiom."
                           preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"Cancel"
                                                    style:UIAlertActionStyleCancel

@@ -8188,6 +8188,53 @@ void settings_application_will_resign_active(void)
            closed ? "closed" : "left open");
 }
 
+// Keep Alive's silent audio stops iOS from suspending Cyanide, which costs
+// battery all day. In the background it is only worth that while something
+// needs the process running:
+//  - an open SpringBoard session (every live tweak has one; the session must
+//    not be frozen or killed with its hijacked thread still in SpringBoard),
+//  - a live loop, run, action, cleanup or RemoteCall in progress,
+//  - kernel access that isn't handed over to launchd, since a session held by
+//    a suspended app is lost when the device sleeps.
+static BOOL settings_background_needs_keepalive(void)
+{
+    return g_springboard_rc_ready != 0 ||
+           g_settings_actions_running != 0 ||
+           settings_cleanup_in_progress() ||
+           settings_any_registered_live_loop_running() ||
+           remote_call_inflight_count() != 0 ||
+           remote_call_helper_unaccounted_count() != 0 ||
+           // Never blocks. A warm-up it reports as cold counts as in flight above.
+           pm_fastkill_warm_session_hint() ||
+           (g_kexploit_done && !kexploit_krw_sockets_detached());
+}
+
+// Releases Keep Alive after this many idle checks in a row (30 s), so a run's
+// automatic retry or a short file operation isn't cut off.
+static const int64_t kKeepAliveIdleCheckSeconds = 5;
+static const NSUInteger kKeepAliveIdleChecksBeforeRelease = 6;
+static uint64_t g_keepalive_idle_watch_generation = 0;   // main queue only
+
+// Main queue only, like the lifecycle callbacks, so a release can't race the
+// foreground return that starts Keep Alive again.
+static void settings_keepalive_idle_watch(uint64_t generation, NSUInteger idleChecks)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kKeepAliveIdleCheckSeconds * (int64_t)NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        if (generation != g_keepalive_idle_watch_generation || !g_app_in_background) return;
+        NSUInteger idle = settings_background_needs_keepalive() ? 0 : idleChecks + 1;
+        if (idle < kKeepAliveIdleChecksBeforeRelease) {
+            settings_keepalive_idle_watch(generation, idle);
+            return;
+        }
+        // End the live-call window first: this is a planned stop, not the
+        // "Keep Alive stopped" case settings_background_live_watch warns about.
+        __sync_add_and_fetch(&g_background_live_generation, 1);
+        excport_gate_set_background_live(false);
+        ds_keepalive_release_idle();
+    });
+}
+
 void settings_application_did_enter_background(void)
 {
     // Round 21: refuse NEW own-process exception-port traps from this moment
@@ -8196,6 +8243,7 @@ void settings_application_did_enter_background(void)
     // under the gate mutex; the round-6 teardown below handles the rest.
     excport_gate_set_backgrounded(true);
     if (__sync_lock_test_and_set(&g_app_in_background, 1)) return;
+    settings_keepalive_idle_watch(++g_keepalive_idle_watch_generation, 0);
 
     // Make the live log panic-durable up to this point (cheap; every line is
     // already fflush'd, this adds the media sync). Do it before the early-return
@@ -9413,6 +9461,11 @@ void settings_application_did_become_active(void)
     // Foreground-idle keeps the bulk read session closed (see
     // settings_application_will_enter_foreground); commands reopen on demand.
     if (!settings_app_state_is_foreground()) return;
+    // Start Keep Alive again if it was released in the background. It has to
+    // be playing before the next backgrounding: iOS may refuse to start audio
+    // from the background.
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kSettingsKeepAlive])
+        ds_keepalive_apply_enabled(YES);
     if (settings_cleanup_in_progress()) return;
     settings_apply_statbar_once_async("became active");
     settings_apply_nsbar_once_async("became active");

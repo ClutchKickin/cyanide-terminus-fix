@@ -9,6 +9,8 @@
 #import <mach/arm/thread_status.h>
 #import <mach/exception_types.h>
 #import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <poll.h>
 #import <stddef.h>
 #import <string.h>
 #import <sys/select.h>
@@ -109,7 +111,10 @@ typedef struct {
     int32_t status;
     uint32_t length;
     uint32_t reserved;
-    uint8_t data[64];
+    // mtefix28: 512-byte payload (was 64). Both ends live in this binary, so
+    // the larger frame needs no negotiation; reads longer than 64 bytes now
+    // take up to 8x fewer worker round trips.
+    uint8_t data[512];
 } RCDuoWorkerReply;
 
 typedef struct {
@@ -210,7 +215,17 @@ static BOOL RCIOTransferTimedNonblocking(int fd, void *buffer, size_t size,
         if (errno != EAGAIN && errno != EWOULDBLOCK) return NO;
         uint64_t now = RCIOMonotonicMilliseconds();
         if (!started || !now || now - started >= timeoutMs) return NO;
-        usleep(10000);
+        uint64_t remaining = (uint64_t)timeoutMs - (now - started);
+        // mtefix28: sleep on poll() instead of a 10 ms usleep loop, so a frame
+        // that arrives right after an EAGAIN is read at once (was up to 10 ms
+        // late on every TRO handshake frame).
+        struct pollfd pfd = {
+            .fd = fd,
+            .events = (short)(writing ? POLLOUT : POLLIN),
+        };
+        int ready = poll(&pfd, 1, (int)MIN(remaining, (uint64_t)INT_MAX));
+        if (ready == 0) return NO;
+        if (ready < 0 && errno != EINTR) return NO;
     }
     return YES;
 }
@@ -218,10 +233,14 @@ static BOOL RCIOTransferTimedNonblocking(int fd, void *buffer, size_t size,
 static void RCIOSetSocketOptions(int fd) {
     struct timeval timeout = {.tv_sec = 300};
     int noSigpipe = 1;
+    int noDelay = 1;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe,
                sizeof(noSigpipe));
+    // mtefix28: tiny request/reply frames on loopback; Nagle would hold a
+    // reply behind a delayed ACK and add latency to every worker op.
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 }
 
 static struct sockaddr_in RCIOAddress(void) {
@@ -1286,6 +1305,13 @@ void RCDuoWorkerIOServer(void) {
     BOOL usedCarrier = NO;
     BOOL terminalScript = NO;
     BOOL bulkSessionActive = NO;
+    // mtefix28: hot-op counters. Successful Read/Write64/Max64 are the hot
+    // path (thousands per apply); logging each one cost a stderr flush plus a
+    // full log_user write per op. Only the first few and every 512th log in
+    // full now, plus this summary; failures always log.
+    unsigned long long hotReads = 0, hotReadBytes = 0;
+    unsigned long long hotWrites = 0, hotMaxes = 0;
+    unsigned long long hotCpuTicks = 0;
     for (;;) {
         RCDuoWorkerRequest request = {0};
         if (!RCIOTransfer(client, &request, sizeof(request), NO)) break;
@@ -1392,16 +1418,38 @@ void RCDuoWorkerIOServer(void) {
             default:
                 break;
         }
-        RCIOWorkerLog(
-            "RC DUO WORKER_IO op=%u seq=%u address=0x%016llx length=%u status=%d cpu_ticks=%llu error=%s\n",
-            request.operation, request.sequence, request.address,
-            request.length, reply.status,
-            (unsigned long long)((uint64_t)clock() - start),
-            reply.status == KRWStatusOK ? "none" :
-                (krw_last_error().UTF8String ?: "unknown"));
+        unsigned long long cpuTicks =
+            (unsigned long long)((uint64_t)clock() - start);
+        BOOL hotOp = request.operation == RCDuoWorkerOpRead ||
+                     request.operation == RCDuoWorkerOpWrite64 ||
+                     request.operation == RCDuoWorkerOpMax64;
+        if (hotOp && reply.status == KRWStatusOK) {
+            if (request.operation == RCDuoWorkerOpRead) {
+                hotReads++;
+                hotReadBytes += request.length;
+            } else if (request.operation == RCDuoWorkerOpWrite64) {
+                hotWrites++;
+            } else {
+                hotMaxes++;
+            }
+            hotCpuTicks += cpuTicks;
+        }
+        unsigned long long hotTotal = hotReads + hotWrites + hotMaxes;
+        if (!hotOp || reply.status != KRWStatusOK ||
+            hotTotal <= 3 || (hotTotal & 511ULL) == 0) {
+            RCIOWorkerLog(
+                "RC DUO WORKER_IO op=%u seq=%u address=0x%016llx length=%u status=%d cpu_ticks=%llu error=%s\n",
+                request.operation, request.sequence, request.address,
+                request.length, reply.status, cpuTicks,
+                reply.status == KRWStatusOK ? "none" :
+                    (krw_last_error().UTF8String ?: "unknown"));
+        }
         if (!RCIOTransfer(client, &reply, sizeof(reply), YES)) break;
         if (request.operation == RCDuoWorkerOpClose) break;
     }
+    RCIOWorkerLog(
+        "RC DUO WORKER_IO summary reads=%llu bytes=%llu writes64=%llu max64=%llu cpu_ticks=%llu\n",
+        hotReads, hotReadBytes, hotWrites, hotMaxes, hotCpuTicks);
     int sessionEnd = krw_kread_bulk_session_end();
     if (sessionEnd != KRWStatusOK) {
         RCIOWorkerLog(

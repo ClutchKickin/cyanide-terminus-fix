@@ -197,6 +197,16 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
+# mtefix28: bundle the exact-build kernelcache for iPhone18,2 / 24A446 so the
+# first KASLR disclosure works offline and never waits on an IPSW download.
+# Named for the exact target profile, so other profiles still fetch their own.
+BUNDLED_KC_SRC="$PWD/resources/kc-iphone18,2-24A446-kaslr"
+BUNDLED_KC_NAME="kernelcache.iphone18,2-24A446-kaslr"
+if [ -f "$BUNDLED_KC_SRC" ]; then
+    echo "==> bundling exact-build kernelcache ($BUNDLED_KC_NAME)"
+    cp "$BUNDLED_KC_SRC" "$APP_PATH/$BUNDLED_KC_NAME"
+fi
+
 # Stamp the packaging time into Info.plist: __DATE__ only changes when the
 # file using it is recompiled, so incremental builds logged stale dates.
 /usr/libexec/PlistBuddy -c "Delete :CyanideBuildDate" "$APP_PATH/Info.plist" >/dev/null 2>&1 || true

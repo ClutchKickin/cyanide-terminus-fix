@@ -347,7 +347,7 @@ static bool ds_poke_bool_ivar(uint64_t obj, uint64_t cls, const char *name, bool
         : 0;
     char encoding[8] = {0};
     bool encodingOK = typesCopy &&
-        remote_read(typesCopy, encoding, sizeof(encoding) - 1);
+        remote_read_string(typesCopy, encoding, sizeof(encoding));
     r_free(typesCopy);
     if (!encodingOK ||
         (encoding[0] != 'B' && encoding[0] != 'c' && encoding[0] != 'C')) {

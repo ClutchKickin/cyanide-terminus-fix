@@ -345,10 +345,15 @@ int krw_kreadbuf(uint64_t address, void *output, size_t size) {
                     error.localizedDescription ?: gContext.lastError]);
         }
         gLastError = @"";
-        [gContext recordAPIEvent:[NSString stringWithFormat:
-            @"KRW_API kreadbuf PASS address=%@ size=0x%zx route=%@ elapsed_ms=%llu",
-            Hex64(address), size, bulkRoute ? @"ack-cache" : @"sealed-read",
-            ElapsedMilliseconds(start)]];
+        // mtefix28: the per-read API line was one more NSString + transcript
+        // entry on every bulk read; the KBULK lines already trace that route,
+        // so skip it there and keep it for sealed reads.
+        if (!bulkRoute) {
+            [gContext recordAPIEvent:[NSString stringWithFormat:
+                @"KRW_API kreadbuf PASS address=%@ size=0x%zx route=%@ elapsed_ms=%llu",
+                Hex64(address), size, @"sealed-read",
+                ElapsedMilliseconds(start)]];
+        }
         return KRWStatusOK;
     } @finally {
         [lock unlock];

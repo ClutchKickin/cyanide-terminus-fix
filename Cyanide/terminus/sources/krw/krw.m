@@ -1062,8 +1062,18 @@ static void KSLideLogToContext(void *opaque, const char *message) {
             KRWTargetProfileName(_profile)],
         @"kernelcache",
     ];
+    // mtefix28: the profile name itself contains dots and a comma
+    // (kernelcache.iphone18,2-24A446-kaslr); fall back to the bundle root
+    // path so the exact-build image is always found by its literal filename.
+    NSString *resourcePath = NSBundle.mainBundle.resourcePath;
     for (NSString *name in names) {
         NSString *path = [NSBundle.mainBundle pathForResource:name ofType:nil];
+        if (!path.length && resourcePath.length) {
+            NSString *direct = [resourcePath stringByAppendingPathComponent:name];
+            if ([NSFileManager.defaultManager fileExistsAtPath:direct]) {
+                path = direct;
+            }
+        }
         if (path.length) return path;
     }
     return nil;
